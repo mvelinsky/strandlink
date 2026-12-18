@@ -1,4 +1,4 @@
-import { Boulder, Bunker, LevelId, PontoonBridge, RoadSite, SalvageCrate, Structure, TerrainType, Vec2 } from './types';
+import { Boulder, Bunker, LevelId, PontoonBridge, RoadSite, SalvageCrate, SoilSample, Structure, TerrainType, Vec2 } from './types';
 
 export const TILE_SIZE = 24;
 export const MAP_COLS = 180;
@@ -73,8 +73,11 @@ export class World {
   elevation: Float32Array;
   moisture: Float32Array;
   terrain: TerrainType[];
-  wear: Float32Array; // 0..1 smooth-rolling soil compaction (desire path -> more grip)
-  rut: Float32Array;  // 0..1 churned/rutted deformation from slip & heavy load (less grip, more sink!)
+  wear: Float32Array;       // 0..1 smooth-rolling soil compaction
+  mudDepthCm: Float32Array; // 0..55 cm deformable soil thickness over firm subsoil
+  bearingK: Float32Array;   // Soil bearing stiffness (36 soft mud -> 160 dirt -> 900 asphalt)
+  rutDepthCm: Float32Array; // Physical excavated rut depth in cm (0..mudDepthCm)
+  gravelFill: Float32Array; // 0..1 organic gravel reinforcement dumped onto ruts/mud
   riverFlow: { vx: number; vy: number }[];
   bunkers: Bunker[] = [];
   boulders: Boulder[] = [];
@@ -98,7 +101,10 @@ export class World {
     this.moisture = new Float32Array(size);
     this.terrain = new Array<TerrainType>(size);
     this.wear = new Float32Array(size);
-    this.rut = new Float32Array(size);
+    this.mudDepthCm = new Float32Array(size);
+    this.bearingK = new Float32Array(size);
+    this.rutDepthCm = new Float32Array(size);
+    this.gravelFill = new Float32Array(size);
     this.riverFlow = new Array(size).fill(null).map(() => ({ vx: 0, vy: 0 }));
 
     this.terrainCanvas = document.createElement('canvas');
@@ -115,6 +121,7 @@ export class World {
     } else {
       this.generate(seed);
     }
+    this.initContinuousSoilFields();
     this.renderTerrainCache();
   }
 
@@ -409,52 +416,108 @@ export class World {
     );
   }
 
+  /** Populate continuous soil thickness (cm) & bearing stiffness fields with smooth organic gradients */
+  private initContinuousSoilFields() {
+    for (let i = 0; i < MAP_COLS * MAP_ROWS; i++) {
+      const t = this.terrain[i];
+      const m = this.moisture[i];
+      if (t === 'road' || t === 'bridge' || t === 'rock') {
+        this.mudDepthCm[i] = 0;
+        this.bearingK[i] = 900;
+      } else if (t === 'gravel') {
+        this.mudDepthCm[i] = 3;
+        this.bearingK[i] = 320;
+      } else if (t === 'water') {
+        this.mudDepthCm[i] = 14;
+        this.bearingK[i] = 110;
+      } else if (t === 'mud') {
+        // Saturated soft earth: low bearingK (34..46) over deep natural earth (46..54 cm)!
+        const bogFrac = Math.max(0, Math.min(1, (m - 0.58) / 0.32));
+        this.mudDepthCm[i] = 44 + bogFrac * 12;
+        this.bearingK[i] = 46 - bogFrac * 12;
+      } else if (t === 'sand') {
+        // Deep loose sand (no shallow bedrock!)
+        this.mudDepthCm[i] = 36;
+        this.bearingK[i] = 88;
+      } else {
+        // Dirt IS firm earth ("hard mud"): deep continuous soil (~46cm), held up by high bearingK (135..225)!
+        const wet = Math.max(0, Math.min(1, (m - 0.35) / 0.30));
+        this.mudDepthCm[i] = 44 + wet * 6;
+        this.bearingK[i] = 225 - wet * 90;
+      }
+    }
+
+    // Smooth soil gradients across natural terrain (keep engineered roads/bridges sharp!)
+    const tmpDepth = new Float32Array(this.mudDepthCm.length);
+    const tmpK = new Float32Array(this.bearingK.length);
+    for (let pass = 0; pass < 2; pass++) {
+      for (let r = 0; r < MAP_ROWS; r++) {
+        for (let c = 0; c < MAP_COLS; c++) {
+          const i = r * MAP_COLS + c;
+          const t = this.terrain[i];
+          if (t === 'road' || t === 'bridge' || t === 'rock' || t === 'water') {
+            tmpDepth[i] = this.mudDepthCm[i];
+            tmpK[i] = this.bearingK[i];
+            continue;
+          }
+          let sumD = 0;
+          let sumK = 0;
+          let cnt = 0;
+          for (let dr = -1; dr <= 1; dr++) {
+            const rr = r + dr;
+            if (rr < 0 || rr >= MAP_ROWS) continue;
+            for (let dc = -1; dc <= 1; dc++) {
+              const cc = c + dc;
+              if (cc < 0 || cc >= MAP_COLS) continue;
+              const ni = rr * MAP_COLS + cc;
+              const nt = this.terrain[ni];
+              if (nt === 'road' || nt === 'bridge' || nt === 'water') continue;
+              sumD += this.mudDepthCm[ni];
+              sumK += this.bearingK[ni];
+              cnt++;
+            }
+          }
+          tmpDepth[i] = cnt > 0 ? sumD / cnt : this.mudDepthCm[i];
+          tmpK[i] = cnt > 0 ? sumK / cnt : this.bearingK[i];
+        }
+      }
+      this.mudDepthCm.set(tmpDepth);
+      this.bearingK.set(tmpK);
+    }
+  }
+
+  /** Bilinear sampler for any continuous Float32Array field */
+  private sampleBilinear(field: Float32Array, x: number, y: number): number {
+    const gx = x / TILE_SIZE - 0.5;
+    const gy = y / TILE_SIZE - 0.5;
+    const c0 = Math.max(0, Math.min(MAP_COLS - 1, Math.floor(gx)));
+    const r0 = Math.max(0, Math.min(MAP_ROWS - 1, Math.floor(gy)));
+    const c1 = Math.min(MAP_COLS - 1, c0 + 1);
+    const r1 = Math.min(MAP_ROWS - 1, r0 + 1);
+    const fx = Math.max(0, Math.min(1, gx - c0));
+    const fy = Math.max(0, Math.min(1, gy - r0));
+
+    const v00 = field[r0 * MAP_COLS + c0];
+    const v10 = field[r0 * MAP_COLS + c1];
+    const v01 = field[r1 * MAP_COLS + c0];
+    const v11 = field[r1 * MAP_COLS + c1];
+
+    const top = v00 + (v10 - v00) * fx;
+    const bot = v01 + (v11 - v01) * fx;
+    return top + (bot - top) * fy;
+  }
+
   private renderTerrainCache() {
     const ctx = this.terrainCanvas.getContext('2d')!;
     const img = ctx.createImageData(WORLD_W, WORLD_H);
     const data = img.data;
 
-    // Paint per-tile color with elevation shading and crisp contour lines
+    // Paint per-pixel colors respecting continuous soil gradients (mudDepthCm, moisture, elevation!)
     for (let r = 0; r < MAP_ROWS; r++) {
       for (let c = 0; c < MAP_COLS; c++) {
         const i = r * MAP_COLS + c;
         const t = this.terrain[i];
         const e = this.elevation[i];
-
-        // Base tactical palette
-        let red = 48;
-        let grn = 55;
-        let blu = 52;
-
-        if (t === 'dirt') {
-          red = 44 + e * 38;
-          grn = 52 + e * 34;
-          blu = 48 + e * 24;
-        } else if (t === 'sand') {
-          red = 86 + e * 34;
-          grn = 76 + e * 28;
-          blu = 54 + e * 18;
-        } else if (t === 'mud') {
-          red = 44 + e * 16;
-          grn = 39 + e * 14;
-          blu = 33 + e * 12;
-        } else if (t === 'water') {
-          red = 20;
-          grn = 58;
-          blu = 78;
-        } else if (t === 'rock') {
-          red = 68 + e * 36;
-          grn = 72 + e * 34;
-          blu = 76 + e * 32;
-        } else if (t === 'road') {
-          red = 56;
-          grn = 62;
-          blu = 69;
-        } else if (t === 'gravel') {
-          red = 112 + e * 20;
-          grn = 117 + e * 20;
-          blu = 122 + e * 18;
-        }
 
         // Check contour line boundary with right/bottom neighbors
         const contourBand = Math.floor(e * 12);
@@ -467,6 +530,59 @@ export class World {
           for (let px = 0; px < TILE_SIZE; px++) {
             const wx = c * TILE_SIZE + px;
             const pIdx = (wy * WORLD_W + wx) * 4;
+
+            let red = 48;
+            let grn = 55;
+            let blu = 52;
+
+            if (t === 'water') {
+              red = 20;
+              grn = 58;
+              blu = 78;
+            } else if (t === 'road') {
+              red = 56;
+              grn = 62;
+              blu = 69;
+            } else if (t === 'gravel') {
+              red = 112 + e * 20;
+              grn = 117 + e * 20;
+              blu = 122 + e * 18;
+            } else if (t === 'rock') {
+              red = 68 + e * 36;
+              grn = 72 + e * 34;
+              blu = 76 + e * 32;
+            } else {
+              // Continuous natural soil gradient: dry firm earth <-> damp loam <-> deep saturated mud (driven by bearingK!)
+              const kPx = this.sampleBilinear(this.bearingK, wx, wy);
+              const moistPx = this.sampleBilinear(this.moisture, wx, wy);
+              const mudT = Math.max(0, Math.min(1, (150 - kPx) / 110));
+              const sandT = t === 'sand'
+                ? Math.max(0.35, Math.min(1, (0.44 - moistPx) / 0.24))
+                : Math.max(0, Math.min(1, (0.39 - moistPx) / 0.16)) * (1 - mudT);
+
+              // Base dirt loam
+              const dirtR = 48 + e * 36;
+              const dirtG = 56 + e * 32;
+              const dirtB = 49 + e * 22;
+
+              // Dry sand ochre
+              const sandR = 92 + e * 34;
+              const sandG = 81 + e * 28;
+              const sandB = 56 + e * 18;
+
+              // Deep saturated mud bog (darker where deeper!)
+              const mudR = 40 - mudT * 10 + e * 14;
+              const mudG = 35 - mudT * 9 + e * 12;
+              const mudB = 29 - mudT * 7 + e * 10;
+
+              red = dirtR * (1 - sandT) + sandR * sandT;
+              grn = dirtG * (1 - sandT) + sandG * sandT;
+              blu = dirtB * (1 - sandT) + sandB * sandT;
+
+              red = red * (1 - mudT) + mudR * mudT;
+              grn = grn * (1 - mudT) + mudG * mudT;
+              blu = blu * (1 - mudT) + mudB * mudT;
+            }
 
             // Subtle texture grain
             const grain = (((wx * 13 ^ wy * 29) & 15) - 8) * 0.7;
@@ -584,9 +700,87 @@ export class World {
     return this.wear[this.idx(col, row)];
   }
 
-  getRutAt(x: number, y: number): number {
+  getRutDepthCm(x: number, y: number): number {
+    return this.sampleBilinear(this.rutDepthCm, x, y);
+  }
+
+  /** Continuous bilinear soil sample at exact world coordinate (x, y) */
+  sampleSoilAt(x: number, y: number): SoilSample {
     const { col, row } = this.getTileCoords(x, y);
-    return this.rut[this.idx(col, row)];
+    const i = this.idx(col, row);
+    const t = this.terrain[i];
+    if (t === 'road' || t === 'bridge' || t === 'rock') {
+      return {
+        terrain: t,
+        mudDepthCm: 0,
+        bearingK: 900,
+        rutDepthCm: 0,
+        gravelFill: 0,
+        moisture: 0,
+        wear: 0,
+      };
+    }
+    const gravelFill = this.sampleBilinear(this.gravelFill, x, y);
+    const rawDepth = this.sampleBilinear(this.mudDepthCm, x, y);
+    const rawK = this.sampleBilinear(this.bearingK, x, y);
+    // Organic gravel fill shrinks effective soft mud depth & boosts soil bearing strength!
+    const mudDepthCm = Math.max(0, rawDepth * (1 - gravelFill * 0.78));
+    const bearingK = rawK * (1 - gravelFill) + 320 * gravelFill;
+
+    return {
+      terrain: t,
+      mudDepthCm,
+      bearingK,
+      rutDepthCm: Math.min(mudDepthCm, this.sampleBilinear(this.rutDepthCm, x, y)),
+      gravelFill,
+      moisture: this.sampleBilinear(this.moisture, x, y),
+      wear: this.sampleBilinear(this.wear, x, y),
+    };
+  }
+
+  /** Dump a Gravel Aggregate bag directly onto mud/ruts anywhere to stabilize & fill ruts! */
+  dumpOrganicGravel(x: number, y: number, radiusPx = 56) {
+    const { col: c0, row: r0 } = this.getTileCoords(x, y);
+    const tileRad = Math.ceil(radiusPx / TILE_SIZE);
+    for (let dr = -tileRad; dr <= tileRad; dr++) {
+      for (let dc = -tileRad; dc <= tileRad; dc++) {
+        const c = c0 + dc;
+        const r = r0 + dr;
+        if (c < 0 || c >= MAP_COLS || r < 0 || r >= MAP_ROWS) continue;
+        const wx = (c + 0.5) * TILE_SIZE;
+        const wy = (r + 0.5) * TILE_SIZE;
+        const d = Math.hypot(wx - x, wy - y);
+        if (d > radiusPx) continue;
+        const i = this.idx(c, r);
+        if (this.terrain[i] === 'water' || this.terrain[i] === 'road' || this.terrain[i] === 'bridge') continue;
+        const falloff = 1 - d / radiusPx;
+        this.gravelFill[i] = Math.min(1, this.gravelFill[i] + 0.45 + falloff * 0.55);
+        this.rutDepthCm[i] = Math.max(0, this.rutDepthCm[i] * (1 - falloff * 0.85));
+      }
+    }
+
+    // Visually paint organic crushed gravel bed over the mud/ruts on wearCanvas
+    const ctx = this.wearCtx;
+    ctx.save();
+    const grad = ctx.createRadialGradient(x, y, 6, x, y, radiusPx);
+    grad.addColorStop(0, 'rgba(154, 160, 166, 0.88)');
+    grad.addColorStop(0.65, 'rgba(136, 142, 148, 0.65)');
+    grad.addColorStop(1, 'rgba(120, 126, 132, 0)');
+    ctx.fillStyle = grad;
+    ctx.beginPath();
+    ctx.arc(x, y, radiusPx, 0, Math.PI * 2);
+    ctx.fill();
+
+    // Scattered aggregate stone speckles
+    for (let k = 0; k < 42; k++) {
+      const a = k * 2.39996;
+      const rr = Math.sqrt(k / 42) * (radiusPx * 0.85);
+      const sx = x + Math.cos(a) * rr;
+      const sy = y + Math.sin(a) * rr;
+      ctx.fillStyle = k % 2 === 0 ? 'rgba(205, 212, 218, 0.55)' : 'rgba(82, 88, 94, 0.55)';
+      ctx.fillRect(sx - 1.5, sy - 1.5, 3, 2.5);
+    }
+    ctx.restore();
   }
 
   getRiverFlowAt(x: number, y: number): { vx: number; vy: number } {
@@ -639,9 +833,9 @@ export class World {
 
   /**
    * Emergent per-wheel tire-terrain interaction at exact contact patch (wx, wy):
-   * - Tire mark darkness/width scales continuously from slip magnitude & normal load (ZERO boolean skidding flag!).
-   * - Gentle rolling compacts dirt/sand into firmer trails (+wear);
-   * - High slip / heavy loads churn mud, dirt, and sand into deeper, less grippy ruts (+rut)!
+   * - Tire mark darkness/width scales continuously from slip magnitude, sinkage depth & normal load.
+   * - Wheel sinkage & slip excavation physically carve rutDepthCm (in cm) into deformable soil!
+   * - Smooth low-slip rolling compacts dirt/sand (+wear) and slightly levels shallow ruts.
    */
   interactWheelPatch(
     wx: number,
@@ -650,6 +844,7 @@ export class World {
     slipSpeed: number,
     normalLoad: number,
     groundSpeed: number,
+    wheelSinkCm: number,
     dt: number,
     hasGrader = false
   ) {
@@ -659,14 +854,13 @@ export class World {
     if (t === 'water') return;
 
     const loadF = Math.max(0.4, Math.min(2.2, normalLoad / 85));
-    // Continuous tire scrub intensity (0 during clean rolling s < 0.20, ramping smoothly to 1.0 under heavy slide/spin/lock)
     const scrub = Math.max(0, Math.min(1, (slipMag - 0.20) / 0.72));
     const motion = Math.max(groundSpeed, slipSpeed);
-    if (motion < 6) return;
+    if (motion < 5) return;
 
     const ctx = this.wearCtx;
 
-    // Hard surfaces (Asphalt, Pontoon Bridge, Rock): rubber marks emerge purely from shear scrub & normal load!
+    // Hard surfaces: rubber marks emerge purely from shear scrub & normal load!
     if (t === 'road' || t === 'bridge' || t === 'rock') {
       if (scrub < 0.05 || slipSpeed < 14) return;
       const alpha = Math.min(0.34, scrub * loadF * 0.24);
@@ -678,7 +872,6 @@ export class World {
       return;
     }
 
-    // Gravel: subtle aggregate scuffing under heavy slip, stays structurally stable
     if (t === 'gravel') {
       if (scrub < 0.12) return;
       const alpha = Math.min(0.18, scrub * loadF * 0.12);
@@ -689,42 +882,40 @@ export class World {
       return;
     }
 
+    const maxDepth = Math.max(0, this.mudDepthCm[i] * (1 - this.gravelFill[i] * 0.78));
     const workRate = dt * loadF * Math.min(2.2, motion / 65);
 
-    if (t === 'mud') {
-      // Driving through mud ALWAYS deforms it; heavy loads & spinning wheels chew deep ruts rapidly!
-      this.rut[i] = Math.min(1, this.rut[i] + workRate * (0.045 + scrub * 0.30));
-      const alpha = Math.min(0.36, 0.08 + scrub * 0.18 + this.rut[i] * 0.10);
-      const rad = 2.0 + loadF * 0.5 + scrub * 1.1;
-      ctx.fillStyle = `rgba(18, 13, 9, ${alpha.toFixed(3)})`;
-      ctx.beginPath();
-      ctx.arc(wx, wy, rad, 0, Math.PI * 2);
-      ctx.fill();
-      return;
+    // Physically excavate rutDepthCm from wheel sinkage & spinning excavation!
+    if (maxDepth > 2) {
+      const excavateCm = Math.max(0, slipSpeed - 12) * 0.26 * dt * (1 - this.rutDepthCm[i] / Math.max(1, maxDepth));
+      const imprintTarget = Math.min(maxDepth, wheelSinkCm * 0.85);
+      if (this.rutDepthCm[i] < imprintTarget) {
+        this.rutDepthCm[i] += (imprintTarget - this.rutDepthCm[i]) * Math.min(1, dt * 1.8);
+      }
+      this.rutDepthCm[i] = Math.min(maxDepth, this.rutDepthCm[i] + excavateCm);
     }
 
-    // Dirt & Sand: emergent compaction vs. churning!
-    if (scrub < 0.24) {
-      // Smooth low-slip rolling compacts soil into a firmer trail & smooths out light ruts
+    // Smooth low-slip rolling compacts dirt/sand & gently smooths shallow ruts (2.2x with Grader!)
+    if (t !== 'mud' && scrub < 0.24) {
       const compMult = hasGrader ? 2.2 : 1.0;
       const prevWear = this.wear[i];
       this.wear[i] = Math.min(1, this.wear[i] + workRate * 0.055 * compMult);
-      this.rut[i] = Math.max(0, this.rut[i] - workRate * 0.03 * compMult);
+      this.rutDepthCm[i] = Math.max(0, this.rutDepthCm[i] - workRate * 0.8 * compMult);
 
       if (this.wear[i] > 0.65 && prevWear <= 0.65 && t === 'dirt') {
-        ctx.fillStyle = 'rgba(84, 76, 62, 0.24)';
+        ctx.fillStyle = 'rgba(84, 76, 62, 0.22)';
         ctx.fillRect(col * TILE_SIZE, row * TILE_SIZE, TILE_SIZE, TILE_SIZE);
       }
-    } else {
-      // High-slip spinning/drifting tears up the soil into loose, less-grippy ruts!
-      this.rut[i] = Math.min(1, this.rut[i] + workRate * scrub * 0.22);
-      this.wear[i] = Math.max(0, this.wear[i] - workRate * scrub * 0.08);
     }
 
-    const alpha = Math.min(0.30, 0.055 * loadF + scrub * 0.16);
-    const rad = 1.7 + loadF * 0.4 + scrub * 0.9;
+    // Visual wheel rut darkness & width scale continuously with real sinkage depth (cm) & scrub!
+    const depthFrac = Math.min(1, wheelSinkCm / 35);
+    const alpha = Math.min(0.38, 0.05 + depthFrac * 0.22 + scrub * 0.14);
+    const rad = 1.7 + depthFrac * 1.8 + scrub * 0.7;
     ctx.fillStyle =
-      t === 'sand'
+      t === 'mud'
+        ? `rgba(16, 11, 7, ${alpha.toFixed(3)})`
+        : t === 'sand'
         ? `rgba(52, 42, 28, ${alpha.toFixed(3)})`
         : `rgba(26, 22, 17, ${alpha.toFixed(3)})`;
     ctx.beginPath();
@@ -736,8 +927,8 @@ export class World {
   addTireWear(x: number, y: number, angle: number, amount: number) {
     const perpX = -Math.sin(angle) * 6;
     const perpY = Math.cos(angle) * 6;
-    this.interactWheelPatch(x + perpX, y + perpY, 0.05, 0, 75, 70, amount);
-    this.interactWheelPatch(x - perpX, y - perpY, 0.05, 0, 75, 70, amount);
+    this.interactWheelPatch(x + perpX, y + perpY, 0.05, 0, 75, 70, 2, amount);
+    this.interactWheelPatch(x - perpX, y - perpY, 0.05, 0, 75, 70, 2, amount);
   }
 
   /** Check if a point structure (relay, charger, anchor) can be deployed at (x, y) */
@@ -830,7 +1021,15 @@ export class World {
         const i = this.idx(col, row);
         if (this.terrain[i] !== 'water') {
           this.terrain[i] = terrain;
-          this.rut[i] = 0; // Grading/graveling/paving stabilizes ruts!
+          this.rutDepthCm[i] = 0; // Grading/graveling/paving stabilizes ruts!
+          if (terrain === 'road') {
+            this.mudDepthCm[i] = 0;
+            this.bearingK[i] = 900;
+          } else if (terrain === 'gravel') {
+            this.mudDepthCm[i] = 3;
+            this.bearingK[i] = 320;
+            this.gravelFill[i] = 1;
+          }
         }
       }
     }

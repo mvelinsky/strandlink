@@ -10,6 +10,16 @@ export type TerrainType =
   | 'road'
   | 'bridge';
 
+export interface SoilSample {
+  terrain: TerrainType;
+  mudDepthCm: number;   // Deformable soil depth to hardpan (cm): 0 on asphalt/rock -> 50 in deep bog
+  bearingK: number;     // Soil bearing stiffness: ~38 soft mud -> ~160 dirt -> 900+ rigid asphalt
+  rutDepthCm: number;   // Physically excavated rut depth from prior wheel passes (cm)
+  gravelFill: number;   // 0..1 organic gravel reinforcement dumped onto soft ground
+  moisture: number;     // 0..1 continuous ground moisture
+  wear: number;         // 0..1 smooth rolling compaction
+}
+
 export type BuildableType = 'relay' | 'charger' | 'bridge' | 'road' | 'anchor';
 
 export type MaterialType =

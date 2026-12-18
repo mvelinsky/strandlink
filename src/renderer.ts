@@ -770,62 +770,81 @@ export class Renderer {
 
   private drawRover(ctx: CanvasRenderingContext2D, game: Game) {
     const r = game.rover;
+    const spec = r.spec;
+    const halfL = spec.length * 0.5;
+    const halfW = spec.width * 0.5;
+
     ctx.save();
     ctx.translate(r.x, r.y);
     ctx.rotate(r.angle);
 
-    // Headlight beam
-    const grad = ctx.createLinearGradient(12, 0, 115, 0);
+    // Headlight beam from actual nose
+    const grad = ctx.createLinearGradient(halfL - 2, 0, halfL + 102, 0);
     grad.addColorStop(0, 'rgba(220, 248, 255, 0.24)');
     grad.addColorStop(1, 'rgba(220, 248, 255, 0)');
     ctx.fillStyle = grad;
     ctx.beginPath();
-    ctx.moveTo(12, -5);
-    ctx.lineTo(115, -36);
-    ctx.lineTo(115, 36);
-    ctx.lineTo(12, 5);
+    ctx.moveTo(halfL - 2, -halfW * 0.55);
+    ctx.lineTo(halfL + 102, -36);
+    ctx.lineTo(halfL + 102, 36);
+    ctx.lineTo(halfL - 2, halfW * 0.55);
     ctx.closePath();
     ctx.fill();
 
-    // Soft shadow
-    ctx.fillStyle = 'rgba(0, 0, 0, 0.45)';
-    ctx.fillRect(-15, -10, 32, 22);
+    // Soft chassis shadow
+    ctx.fillStyle = 'rgba(0, 0, 0, 0.44)';
+    ctx.beginPath();
+    ctx.roundRect(-halfL - 1, -halfW - 1, spec.length + 3, spec.width + 4, 5);
+    ctx.fill();
 
-    // 6 Heavy Rover Wheels (front axle visibly pivots with steerAngle!)
-    ctx.fillStyle = '#12161a';
-    for (const wx of [-11, 0]) {
-      ctx.fillRect(wx - 3.5, -12.5, 7, 4);
-      ctx.fillRect(wx - 3.5, 8.5, 7, 4);
-    }
-    for (const wy of [-10.5, 10.5]) {
-      ctx.save();
-      ctx.translate(10, wy);
-      ctx.rotate(r.steerAngle);
-      ctx.fillRect(-3.8, -2.1, 7.6, 4.2);
-      ctx.restore();
+    // Universal N-Wheel Rendering — 100% synced to spec.axles physics geometry!
+    for (const axle of spec.axles) {
+      const steer = r.steerAngle * axle.steerFactor;
+      const wLen = Math.max(6.2, ((axle.wheelRadiusCm ?? spec.wheelRadiusCm) / 38) * 7.4);
+      const wWid = Math.max(3.4, (axle.tireWidthFactor ?? spec.tireWidthFactor) * 4.0);
+      const isDriven = axle.driveShare > 0;
+
+      for (const side of [-1, 1]) {
+        ctx.save();
+        ctx.translate(axle.rx, side * axle.halfTrack);
+        ctx.rotate(steer);
+        ctx.fillStyle = '#11161b';
+        ctx.strokeStyle = isDriven ? '#2e3a46' : '#20262c';
+        ctx.lineWidth = 0.8;
+        ctx.beginPath();
+        ctx.roundRect(-wLen * 0.5, -wWid * 0.5, wLen, wWid, 1.2);
+        ctx.fill();
+        ctx.stroke();
+        ctx.restore();
+      }
     }
 
-    // Main Chassis
-    ctx.fillStyle = '#cfdbe6';
+    // Main Chassis Body
+    ctx.fillStyle = spec.bodyColor;
     ctx.strokeStyle = '#1a242e';
     ctx.lineWidth = 1.5;
     ctx.beginPath();
-    ctx.roundRect(-15, -9, 30, 18, 4);
+    ctx.roundRect(-halfL, -halfW, spec.length, spec.width, 4);
     ctx.fill();
     ctx.stroke();
 
-    // Front Cockpit Visor
-    ctx.fillStyle = '#0d1b26';
-    ctx.fillRect(6, -6, 6, 12);
-    ctx.fillStyle = r.signal > 0.25 ? '#4be1f5' : '#ff5a5f';
-    ctx.fillRect(10, -5, 2.5, 10);
+    // Forward Cockpit Cab & Visor
+    const cabLen = Math.min(11, spec.length * 0.3);
+    const cabX = halfL - cabLen - 2;
+    const cabW = spec.width - 5;
+    ctx.fillStyle = spec.cabColor;
+    ctx.beginPath();
+    ctx.roundRect(cabX, -cabW * 0.5, cabLen, cabW, 2);
+    ctx.fill();
+    ctx.fillStyle = r.signal > 0.25 ? spec.accentColor : '#ff5a5f';
+    ctx.fillRect(cabX + cabLen - 3, -cabW * 0.42, 2.5, cabW * 0.84);
 
-    // Rear Cargo Bed — render actual arranged cargo crates at their exact deck positions!
-    const bedX = -13;
-    const bedY = -7;
-    const bedLen = 16; // along rover X (front is +X = row 0, rear is -X = row rows-1)
-    const bedWid = 14; // along rover Y (left is -Y = col 0, right is +Y = col cols-1)
-    ctx.fillStyle = '#33404c';
+    // Rear Cargo Bed — render actual arranged cargo crates at exact deck coordinates!
+    const bedX = -halfL + 2.5;
+    const bedY = -halfW + 2.2;
+    const bedLen = Math.max(10, cabX - bedX - 2.2);
+    const bedWid = spec.width - 4.4;
+    ctx.fillStyle = '#2d3944';
     ctx.fillRect(bedX, bedY, bedLen, bedWid);
 
     const cols = game.deckCols;
@@ -843,81 +862,78 @@ export class Renderer {
       ctx.strokeRect(rx, ry, rw, rh);
     }
 
-    // Front Mounted Equipment (Grader Blade or Compactor Roller Drum!)
+    // Front Mounted Equipment (anchored cleanly to actual vehicle nose!)
+    const noseX = halfL;
     if (game.equippedAttachment === 'grader') {
-      // Hydraulic arms
       ctx.strokeStyle = '#6c7a86';
       ctx.lineWidth = 2.2;
       ctx.beginPath();
-      ctx.moveTo(14, -6);
-      ctx.lineTo(19, -9);
-      ctx.moveTo(14, 6);
-      ctx.lineTo(19, 9);
+      ctx.moveTo(noseX - 1, -halfW * 0.65);
+      ctx.lineTo(noseX + 4, -halfW);
+      ctx.moveTo(noseX - 1, halfW * 0.65);
+      ctx.lineTo(noseX + 4, halfW);
       ctx.stroke();
-      // Angled steel grader blade
       ctx.fillStyle = '#f5a623';
       ctx.strokeStyle = '#141a21';
       ctx.lineWidth = 1.4;
       ctx.beginPath();
-      ctx.moveTo(19, -15);
-      ctx.lineTo(23, -14);
-      ctx.lineTo(21, 14);
-      ctx.lineTo(17, 15);
+      ctx.moveTo(noseX + 4, -halfW - 6);
+      ctx.lineTo(noseX + 8, -halfW - 5);
+      ctx.lineTo(noseX + 6, halfW + 5);
+      ctx.lineTo(noseX + 2, halfW + 6);
       ctx.closePath();
       ctx.fill();
       ctx.stroke();
     } else if (game.equippedAttachment === 'roller') {
-      // Heavy front yoke
       ctx.strokeStyle = '#5a6672';
       ctx.lineWidth = 2.5;
       ctx.beginPath();
-      ctx.moveTo(14, -12);
-      ctx.lineTo(21, -13);
-      ctx.moveTo(14, 12);
-      ctx.lineTo(21, 13);
+      ctx.moveTo(noseX - 1, -halfW - 2);
+      ctx.lineTo(noseX + 6, -halfW - 3);
+      ctx.moveTo(noseX - 1, halfW + 2);
+      ctx.lineTo(noseX + 6, halfW + 3);
       ctx.stroke();
-      // Heavy steel compactor drum
       ctx.fillStyle = '#c89b2b';
       ctx.strokeStyle = '#141a21';
       ctx.lineWidth = 1.5;
       ctx.beginPath();
-      ctx.roundRect(18, -14, 8, 28, 3);
+      ctx.roundRect(noseX + 3, -halfW - 5, 8, spec.width + 10, 3);
       ctx.fill();
       ctx.stroke();
-      // Drum rib highlights
       ctx.strokeStyle = 'rgba(255, 255, 255, 0.28)';
       ctx.lineWidth = 1;
       ctx.beginPath();
-      ctx.moveTo(21, -12);
-      ctx.lineTo(21, 12);
-      ctx.moveTo(24, -12);
-      ctx.lineTo(24, 12);
+      ctx.moveTo(noseX + 6, -halfW - 3);
+      ctx.lineTo(noseX + 6, halfW + 3);
+      ctx.moveTo(noseX + 9, -halfW - 3);
+      ctx.lineTo(noseX + 9, halfW + 3);
       ctx.stroke();
     }
 
     // Rear Brake Lights & Reverse Lights
+    const tailX = -halfL - 1;
     if (r.isBraking) {
       ctx.fillStyle = '#ff3b3f';
       ctx.shadowColor = '#ff3b3f';
       ctx.shadowBlur = 8;
-      ctx.fillRect(-16, -7.5, 2.5, 4);
-      ctx.fillRect(-16, 3.5, 2.5, 4);
+      ctx.fillRect(tailX, -halfW + 1.5, 2.5, 4);
+      ctx.fillRect(tailX, halfW - 5.5, 2.5, 4);
       ctx.shadowBlur = 0;
     } else if (r.isReversing) {
       ctx.fillStyle = '#e8f7ff';
       ctx.shadowColor = '#ffffff';
       ctx.shadowBlur = 8;
-      ctx.fillRect(-16, -7.5, 2.5, 4);
-      ctx.fillRect(-16, 3.5, 2.5, 4);
+      ctx.fillRect(tailX, -halfW + 1.5, 2.5, 4);
+      ctx.fillRect(tailX, halfW - 5.5, 2.5, 4);
       ctx.shadowBlur = 0;
     }
 
-    // Charging aura
+    // Refueling / Charging aura
     if (r.isCharging) {
       ctx.strokeStyle = 'rgba(69, 229, 140, 0.75)';
       ctx.lineWidth = 2;
       ctx.beginPath();
-      ctx.arc(0, 0, 22 + Math.sin(this.t * 6) * 2, 0, Math.PI * 2);
+      ctx.arc(0, 0, halfL + 7 + Math.sin(this.t * 6) * 2, 0, Math.PI * 2);
       ctx.stroke();
     }
 

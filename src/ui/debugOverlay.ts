@@ -3,7 +3,6 @@ import {
   evalPowerCurve,
   evalTorqueCurve,
   IDLE_RPM,
-  REDLINE_RPM,
 } from '../vehicle';
 
 export class DebugOverlayUI {
@@ -23,7 +22,6 @@ export class DebugOverlayUI {
     this.game.debugOverlay = !this.game.debugOverlay;
     this.panel.classList.toggle('hidden', !this.game.debugOverlay);
     this.btnToggle.classList.toggle('active-dbg', this.game.debugOverlay);
-    this.btnToggle.textContent = this.game.debugOverlay ? 'DBG: ON' : 'DBG';
   }
 
   update() {
@@ -37,6 +35,9 @@ export class DebugOverlayUI {
     const w = this.curveCanvas.width;
     const h = this.curveCanvas.height;
     const r = this.game.rover;
+    const spec = r.spec;
+    const redline = spec.redlineRpm;
+    const peak = spec.peakTorqueRpm;
 
     ctx.clearRect(0, 0, w, h);
     ctx.fillStyle = 'rgba(6, 10, 14, 0.9)';
@@ -54,11 +55,11 @@ export class DebugOverlayUI {
     }
 
     const rpmToX = (rpm: number) =>
-      ((rpm - IDLE_RPM) / (REDLINE_RPM - IDLE_RPM)) * (w - 16) + 8;
+      ((rpm - IDLE_RPM) / (redline - IDLE_RPM)) * (w - 16) + 8;
     const valToY = (v: number) => h - 10 - v * (h - 22);
 
     // Rev limiter zone
-    const revX = rpmToX(5850);
+    const revX = rpmToX(redline - 350);
     ctx.fillStyle = 'rgba(255, 90, 95, 0.16)';
     ctx.fillRect(revX, 0, w - revX, h);
 
@@ -66,9 +67,9 @@ export class DebugOverlayUI {
     ctx.strokeStyle = '#4be1f5';
     ctx.lineWidth = 2;
     ctx.beginPath();
-    for (let rpm = IDLE_RPM; rpm <= REDLINE_RPM; rpm += 100) {
+    for (let rpm = IDLE_RPM; rpm <= redline; rpm += 100) {
       const x = rpmToX(rpm);
-      const y = valToY(evalTorqueCurve(rpm));
+      const y = valToY(evalTorqueCurve(rpm, peak, redline));
       if (rpm === IDLE_RPM) ctx.moveTo(x, y);
       else ctx.lineTo(x, y);
     }
@@ -78,9 +79,9 @@ export class DebugOverlayUI {
     ctx.strokeStyle = '#f5a623';
     ctx.lineWidth = 1.8;
     ctx.beginPath();
-    for (let rpm = IDLE_RPM; rpm <= REDLINE_RPM; rpm += 100) {
+    for (let rpm = IDLE_RPM; rpm <= redline; rpm += 100) {
       const x = rpmToX(rpm);
-      const y = valToY(evalPowerCurve(rpm));
+      const y = valToY(evalPowerCurve(rpm, peak, redline));
       if (rpm === IDLE_RPM) ctx.moveTo(x, y);
       else ctx.lineTo(x, y);
     }
@@ -95,13 +96,13 @@ export class DebugOverlayUI {
     ctx.lineTo(curX, h);
     ctx.stroke();
 
-    const curTqY = valToY(evalTorqueCurve(r.rpm));
+    const curTqY = valToY(evalTorqueCurve(r.rpm, peak, redline));
     ctx.fillStyle = '#4be1f5';
     ctx.beginPath();
     ctx.arc(curX, curTqY, 4, 0, Math.PI * 2);
     ctx.fill();
 
-    const curPwY = valToY(evalPowerCurve(r.rpm));
+    const curPwY = valToY(evalPowerCurve(r.rpm, peak, redline));
     ctx.fillStyle = '#f5a623';
     ctx.beginPath();
     ctx.arc(curX, curPwY, 3.5, 0, Math.PI * 2);
@@ -119,16 +120,19 @@ export class DebugOverlayUI {
 
   private renderStats() {
     const r = this.game.rover;
+    const spec = r.spec;
     const d = r.debug;
-    const gear = r.gear === -1 ? 'R' : r.gear === 0 ? 'N' : `G${r.gear}`;
+    const gear =
+      r.gear === -1 ? 'R' : r.gear === 0 ? 'N' : r.lowRange ? `L${r.gear}` : `G${r.gear}`;
+    const sv = d.sideView;
 
     this.statsEl.innerHTML = `
+      <div><span>CHASSIS</span><strong>${spec.drivetrainTag} (${spec.axles.length * 2}W)</strong></div>
       <div><span>GEAR / RPM</span><strong>${gear} · ${Math.round(r.rpm)}</strong></div>
       <div><span>vLong / vLat</span><strong>${d.vLong.toFixed(1)} / ${d.vLat.toFixed(1)}</strong></div>
       <div><span>SLIP ANGLE</span><strong>${d.slipAngleDeg.toFixed(1)}°</strong></div>
-      <div><span>WHEEL F / R</span><strong>${r.wheelSpeedF.toFixed(0)} / ${r.wheelSpeedR.toFixed(0)}</strong></div>
-      <div><span>STEER / ω</span><strong>${((r.steerAngle * 180) / Math.PI).toFixed(1)}° · ${r.omega.toFixed(2)}</strong></div>
-      <div><span>BRAKE / ENG-B</span><strong>${Math.round(r.brakePressure * 100)}% · ${Math.round(d.engineBrakeForce)}</strong></div>
+      <div><span>SINK F / R (CLR)</span><strong>${sv.frontSinkCm.toFixed(0)} / ${sv.rearSinkCm.toFixed(0)}cm (${sv.clearanceCm.toFixed(0)})</strong></div>
+      <div><span>BELLY UNLOAD</span><strong>${sv.bellyUnloadPct.toFixed(0)}% (${sv.bellyPenetrationCm.toFixed(1)}cm)</strong></div>
       <div><span>FUEL BURN</span><strong>${d.fuelBurnPerSec.toFixed(2)} L/s</strong></div>
       <div><span>CG (lf/lr/lat)</span><strong>${d.lf.toFixed(1)}/${d.lr.toFixed(1)} · ${d.cgLat.toFixed(2)}</strong></div>
     `;
@@ -140,9 +144,10 @@ export class DebugOverlayUI {
           : w.spinning
           ? '<span class="dbg-tag spin">SPIN</span>'
           : '<span class="dbg-tag ok">GRIP</span>';
+        const drvMark = w.driven ? '●' : '○';
         return `
           <div class="dbg-wheel-row">
-            <strong>${w.id}</strong>
+            <strong>${drvMark}${w.id}</strong>
             <span>${w.terrain.toUpperCase()}</span>
             <span>μ${w.mu.toFixed(2)}</span>
             <span>w${Math.round(w.wheelSpeed)}</span>

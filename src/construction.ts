@@ -24,7 +24,7 @@ export interface BlueprintState {
 }
 
 export interface ActiveBuildState {
-  kind: 'structure' | 'road_material';
+  kind: 'structure' | 'road_material' | 'organic_gravel';
   materialType: MaterialType;
   x: number;
   y: number;
@@ -233,6 +233,51 @@ export class ConstructionManager {
     return true;
   }
 
+  /** Dump a Gravel Aggregate bag organically into soft mud or deep ruts anywhere! */
+  startOrganicGravelDump(
+    rover: VehicleState,
+    world: World,
+    cargo: CargoDeck,
+    sound: SoundEngine,
+    hooks: ConstructionHooks
+  ): boolean {
+    if (this.activeBuild) return false;
+    if (cargo.getMaterialCount('gravel') <= 0) {
+      sound.playError();
+      hooks.toast('No Gravel Aggregate on deck! Load some at a bunker [F].', 'warn');
+      return false;
+    }
+    if (rover.speed > 18) {
+      sound.playError();
+      hooks.toast('Come to a stop to dump Gravel Aggregate into the mud!', 'warn');
+      return false;
+    }
+    const targetX = rover.x + Math.cos(rover.angle) * 24;
+    const targetY = rover.y + Math.sin(rover.angle) * 24;
+    const soil = world.sampleSoilAt(targetX, targetY);
+    if (soil.terrain === 'water' || soil.terrain === 'road' || soil.terrain === 'bridge') {
+      sound.playError();
+      hooks.toast('Cannot dump loose gravel here — use on mud, sand, or rutted dirt.', 'warn');
+      return false;
+    }
+
+    this.activeBuild = {
+      kind: 'organic_gravel',
+      materialType: 'gravel',
+      x: targetX,
+      y: targetY,
+      angle: rover.angle,
+      length: 56,
+      width: 56,
+      elapsed: 0,
+      duration: 1.4,
+      label: 'FILLING RUTS WITH GRAVEL',
+    };
+    sound.playWinchAttach();
+    hooks.toast('Dumping Gravel Aggregate to stabilize mud & fill ruts...', 'info');
+    return true;
+  }
+
   update(
     dt: number,
     time: number,
@@ -320,6 +365,14 @@ export class ConstructionManager {
     this.activeBuild = null;
     if (!cargo.consumeMaterial(ab.materialType)) return;
     hooks.onDeckChanged();
+
+    if (ab.kind === 'organic_gravel') {
+      world.dumpOrganicGravel(ab.x, ab.y, 58);
+      sound.playDeploy(false);
+      hooks.spawnDust(ab.x, ab.y, 'rgba(185, 192, 198, 0.85)', 12);
+      hooks.toast('Gravel dumped! Ruts filled & soil bearing strength raised.', 'good');
+      return;
+    }
 
     if (ab.kind === 'road_material' && ab.roadSiteId) {
       const site = world.roadSites.find((s) => s.id === ab.roadSiteId);

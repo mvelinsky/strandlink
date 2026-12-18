@@ -25,6 +25,7 @@ import {
   Vec2,
 } from './types';
 import { VehicleController, VehicleState } from './vehicle';
+import { VEHICLE_SPECS, VehicleId } from './vehicles';
 import { World } from './world';
 
 const CARGO_NAMES = [
@@ -51,6 +52,7 @@ export class Game {
   world!: World;
   sound: SoundEngine;
   levelId: LevelId = 'frontier';
+  vehicleId: VehicleId = 'r09_4x4';
 
   readonly vehicle = new VehicleController();
   readonly cargo = new CargoDeck();
@@ -98,8 +100,13 @@ export class Game {
     onDeckChanged: () => this.onContractsChanged(),
   };
 
-  constructor(sound: SoundEngine, levelId: LevelId = 'frontier') {
+  constructor(
+    sound: SoundEngine,
+    levelId: LevelId = 'frontier',
+    vehicleId: VehicleId = 'r09_4x4'
+  ) {
     this.sound = sound;
+    this.vehicleId = vehicleId;
     this.loadLevel(levelId);
   }
 
@@ -114,6 +121,8 @@ export class Game {
     this.currentNearBunker = null;
     this.upgrades = { treads: 0, battery: 0, cargo: 0, winch: 0, antenna: 0 };
     this.cargo.reset();
+    const spec = VEHICLE_SPECS[this.vehicleId] ?? VEHICLE_SPECS.r09_4x4;
+    this.cargo.configureDeck(spec.deckCols, spec.deckRows);
     this.construction.reset();
     this.vehicle.resetControls();
 
@@ -121,8 +130,8 @@ export class Game {
     const startX = hub.x + (levelId === 'proving' ? 90 : 0);
     const startY = hub.y + (levelId === 'proving' ? 14 : 42);
     const startAngle = levelId === 'proving' ? 0 : -Math.PI / 2;
-    this.rover = this.vehicle.createInitialState(startX, startY, startAngle);
-    const baseFuel = levelId === 'proving' ? 1000 : 100;
+    this.rover = this.vehicle.createInitialState(startX, startY, startAngle, spec);
+    const baseFuel = Math.round((levelId === 'proving' ? 1000 : 100) * spec.fuelTankMult);
     this.rover.maxBattery = baseFuel;
     this.rover.battery = baseFuel;
     this.cam.x = startX;
@@ -134,6 +143,8 @@ export class Game {
     const rows = this.deckRows;
     if (levelId === 'proving') {
       this.cargo.addMaterial('bridge', rows);
+      this.cargo.addMaterial('gravel', rows);
+      this.cargo.addMaterial('gravel', rows);
     } else {
       this.cargo.addMaterial('relay', rows);
       this.cargo.addMaterial('gravel', rows);
@@ -160,7 +171,34 @@ export class Game {
   get activeContracts(): Contract[] { return this.contracts.filter((c) => c.accepted); }
 
   getMaterialCount(type: MaterialType): number { return this.cargo.getMaterialCount(type); }
-  getCargoPhysics(): CargoPhysics { return this.cargo.computePhysics(this.deckRows); }
+  getCargoPhysics(): CargoPhysics {
+    return this.cargo.computePhysics(this.deckRows, this.rover.spec.dryMassKg);
+  }
+
+  selectVehicle(id: VehicleId) {
+    const spec = VEHICLE_SPECS[id];
+    if (!spec) return;
+    this.vehicleId = id;
+    const prev = this.rover;
+    const fuelFrac = prev ? prev.battery / Math.max(1, prev.maxBattery) : 1;
+    const next = this.vehicle.createInitialState(prev.x, prev.y, prev.angle, spec);
+    const maxFuel = Math.round(
+      (this.levelId === 'proving' ? 1000 : 100 + this.upgrades.battery * 45) * spec.fuelTankMult
+    );
+    next.maxBattery = maxFuel;
+    next.battery = Math.max(10, Math.round(maxFuel * fuelFrac));
+    this.rover = next;
+    this.vehicle.resetControls();
+    this.construction.cancelBlueprint();
+    this.cargo.configureDeck(spec.deckCols, spec.deckRows);
+    this.cargo.autoBalance(this.deckRows);
+    this.sound.playDeploy(true);
+    this.onToast({
+      text: `${spec.name.toUpperCase()} (${spec.drivetrainTag} · ${spec.axles.length * 2}W)`,
+      tone: 'good',
+    });
+    this.onContractsChanged();
+  }
   getDynamicShortcuts() { return this.cargo.getDynamicShortcuts(); }
 
   canPlaceOnDeck(x: number, y: number, w: number, h: number, ignoreId?: string): boolean {
@@ -202,20 +240,48 @@ export class Game {
     return true;
   }
 
+  toggleLowRange() {
+    if (!this.rover.spec.hasLowRange) {
+      this.onToast({
+        text: `${this.rover.spec.shortName} has no LO-range transfer case.`,
+        tone: 'warn',
+      });
+      return;
+    }
+    this.rover.lowRange = !this.rover.lowRange;
+    this.sound.playWinchAttach();
+    this.onToast({
+      text: this.rover.lowRange
+        ? 'TRANSFER CASE: LO-RANGE CRAWLER (L1–L2 · High Torque, Anti-Dig)'
+        : 'TRANSFER CASE: HI-RANGE (1–5 · Highway)',
+      tone: 'info',
+    });
+  }
+
   useDynamicShortcut(slotIndex: number): boolean {
     const entry = this.cargo.getDynamicShortcuts()[slotIndex];
     if (!entry) return false;
 
-    if (entry.type === 'gravel' || entry.type === 'cement') {
-      if (
-        this.nearActionRoadSite &&
-        ((entry.type === 'gravel' && this.nearActionRoadSite.stage === 'needs_gravel') ||
-          (entry.type === 'cement' && this.nearActionRoadSite.stage === 'needs_cement'))
-      ) {
+    if (entry.type === 'gravel') {
+      if (this.nearActionRoadSite && this.nearActionRoadSite.stage === 'needs_gravel') {
+        return this.interactRoadSite();
+      }
+      // Organic gravel dump directly into mud/ruts anywhere!
+      return this.construction.startOrganicGravelDump(
+        this.rover,
+        this.world,
+        this.cargo,
+        this.sound,
+        this.constructionHooks
+      );
+    }
+
+    if (entry.type === 'cement') {
+      if (this.nearActionRoadSite && this.nearActionRoadSite.stage === 'needs_cement') {
         return this.interactRoadSite();
       }
       this.onToast({
-        text: `${entry.count}× ${MATERIAL_SPECS[entry.type].name} on deck — bring to a road site & press [B].`,
+        text: `${entry.count}× ${MATERIAL_SPECS.cement.name} on deck — bring to a compacted gravel road site & press [B].`,
         tone: 'info',
       });
       return false;
@@ -439,7 +505,8 @@ export class Game {
     this.rover.omega = 0;
     this.rover.steerAngle = 0;
     this.rover.slip = 0;
-    this.rover.wheelSpeeds = [0, 0, 0, 0];
+    this.rover.wheelSpeeds.fill(0);
+    this.rover.wheelSinksCm.fill(0);
     this.rover.wheelSpeedF = 0;
     this.rover.wheelSpeedR = 0;
     this.rover.rpm = 900;

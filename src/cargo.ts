@@ -13,13 +13,20 @@ export class CargoDeck {
   ownedAttachments = new Set<FrontAttachment>(['none', 'grader', 'roller']);
   equippedAttachment: FrontAttachment = 'none';
   private nextId = 1;
+  private baseCols = 3;
+  private baseRows = 4;
+
+  configureDeck(cols: number, rows: number) {
+    this.baseCols = Math.max(2, cols);
+    this.baseRows = Math.max(2, rows);
+  }
 
   get cols(): number {
-    return 4;
+    return this.baseCols;
   }
 
   getRows(cargoUpgradeLevel: number): number {
-    return 3 + cargoUpgradeLevel;
+    return this.baseRows + cargoUpgradeLevel;
   }
 
   getUsedSlots(): number {
@@ -185,8 +192,7 @@ export class CargoDeck {
     }));
   }
 
-  computePhysics(rows: number): CargoPhysics {
-    const roverDryKg = 600;
+  computePhysics(rows: number, roverDryKg = 600): CargoPhysics {
     const cols = this.cols;
 
     let totalCargoKg = 0;

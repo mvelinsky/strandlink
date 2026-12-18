@@ -1,10 +1,11 @@
-import type { CargoPhysics, TerrainType, Vec2 } from '../src/types.ts';
+import type { CargoPhysics, SoilSample, TerrainType, Vec2 } from '../src/types.ts';
 import {
   VehicleController,
   type PhysicsWorld,
   type VehicleInput,
   type VehicleState,
 } from '../src/vehicle.ts';
+import { VEHICLE_SPECS } from '../src/vehicles.ts';
 
 /** Pure headless mock world for isolated vehicle & ICE physics tests */
 class MockWorld implements PhysicsWorld {
@@ -16,17 +17,21 @@ class MockWorld implements PhysicsWorld {
   slopeFn: (x: number, y: number) => Vec2;
   flowFn: (x: number, y: number) => { vx: number; vy: number };
   wearMap = new Map<string, number>();
-  rutMap = new Map<string, number>();
+  rutCmMap = new Map<string, number>();
+  gravelFillMap = new Map<string, number>();
   asphaltMarkEvents = 0;
+  mudDepthOverride?: number;
 
   constructor(
     terrain: TerrainType | ((x: number, y: number) => TerrainType) = 'road',
     slope: Vec2 | ((x: number, y: number) => Vec2) = { x: 0, y: 0 },
-    flow: { vx: number; vy: number } | ((x: number, y: number) => { vx: number; vy: number }) = { vx: 0, vy: 0 }
+    flow: { vx: number; vy: number } | ((x: number, y: number) => { vx: number; vy: number }) = { vx: 0, vy: 0 },
+    mudDepthCm?: number
   ) {
     this.terrainFn = typeof terrain === 'function' ? terrain : () => terrain;
     this.slopeFn = typeof slope === 'function' ? slope : () => slope;
     this.flowFn = typeof flow === 'function' ? flow : () => flow;
+    this.mudDepthOverride = mudDepthCm;
   }
 
   private tileKey(x: number, y: number) {
@@ -34,13 +39,36 @@ class MockWorld implements PhysicsWorld {
   }
 
   getTerrainAt(x: number, y: number): TerrainType { return this.terrainFn(x, y); }
-  getWearAt(x: number, y: number): number { return this.wearMap.get(this.tileKey(x, y)) ?? 0; }
-  getRutAt(x: number, y: number): number { return this.rutMap.get(this.tileKey(x, y)) ?? 0; }
+  getRutDepthCm(x: number, y: number): number { return this.rutCmMap.get(this.tileKey(x, y)) ?? 0; }
   getRoadSiteAt() { return null; }
   getSlopeGradient(x: number, y: number): Vec2 { return this.slopeFn(x, y); }
   getRiverFlowAt(x: number, y: number) { return this.flowFn(x, y); }
   getSignalStrength(): number { return 1; }
   isInChargeZone(): boolean { return false; }
+
+  sampleSoilAt(x: number, y: number): SoilSample {
+    const t = this.getTerrainAt(x, y);
+    const key = this.tileKey(x, y);
+    const gravelFill = this.gravelFillMap.get(key) ?? 0;
+    let rawDepth = 0;
+    let rawK = 900;
+    if (t === 'mud') { rawDepth = this.mudDepthOverride ?? 46; rawK = 38; }
+    else if (t === 'sand') { rawDepth = 18; rawK = 88; }
+    else if (t === 'dirt') { rawDepth = 8; rawK = 165; }
+    else if (t === 'gravel') { rawDepth = 3; rawK = 320; }
+    else if (t === 'water') { rawDepth = 14; rawK = 110; }
+    const mudDepthCm = Math.max(0, rawDepth * (1 - gravelFill * 0.78));
+    const bearingK = rawK * (1 - gravelFill) + 320 * gravelFill;
+    return {
+      terrain: t,
+      mudDepthCm,
+      bearingK,
+      rutDepthCm: Math.min(mudDepthCm, this.rutCmMap.get(key) ?? 0),
+      gravelFill,
+      moisture: t === 'mud' ? 0.85 : t === 'sand' ? 0.2 : 0.45,
+      wear: this.wearMap.get(key) ?? 0,
+    };
+  }
 
   interactWheelPatch(
     wx: number,
@@ -49,29 +77,32 @@ class MockWorld implements PhysicsWorld {
     slipSpeed: number,
     normalLoad: number,
     groundSpeed: number,
+    wheelSinkCm: number,
     dt: number
   ): void {
-    const t = this.getTerrainAt(wx, wy);
+    const soil = this.sampleSoilAt(wx, wy);
+    const t = soil.terrain;
     const key = this.tileKey(wx, wy);
     const loadF = Math.max(0.4, Math.min(2.2, normalLoad / 85));
     const scrub = Math.max(0, Math.min(1, (slipMag - 0.20) / 0.72));
     const motion = Math.max(groundSpeed, slipSpeed);
-    if (motion < 6) return;
+    if (motion < 5) return;
 
     if (t === 'road' || t === 'bridge' || t === 'rock') {
       if (scrub >= 0.05 && slipSpeed >= 14) this.asphaltMarkEvents++;
       return;
     }
 
-    const work = dt * loadF * Math.min(2.2, motion / 65);
-    if (t === 'mud') {
-      this.rutMap.set(key, Math.min(1, (this.rutMap.get(key) ?? 0) + work * (0.045 + scrub * 0.30)));
-    } else if (t === 'dirt' || t === 'sand') {
-      if (scrub < 0.24) {
-        this.wearMap.set(key, Math.min(1, (this.wearMap.get(key) ?? 0) + work * 0.055));
-      } else {
-        this.rutMap.set(key, Math.min(1, (this.rutMap.get(key) ?? 0) + work * scrub * 0.22));
-      }
+    if (soil.mudDepthCm > 2) {
+      const cur = this.rutCmMap.get(key) ?? 0;
+      const exc = Math.max(0, slipSpeed - 12) * 0.26 * dt * (1 - cur / soil.mudDepthCm);
+      let next = cur;
+      if (next < wheelSinkCm * 0.85) next += (wheelSinkCm * 0.85 - next) * Math.min(1, dt * 1.8);
+      this.rutCmMap.set(key, Math.min(soil.mudDepthCm, next + exc));
+    }
+
+    if ((t === 'dirt' || t === 'sand') && scrub < 0.24) {
+      this.wearMap.set(key, Math.min(1, (this.wearMap.get(key) ?? 0) + dt * loadF * 0.055));
     }
   }
 }
@@ -473,18 +504,99 @@ console.log('\n[12] Emergent Terrain Deformation & Shear-Driven Tire Marks');
   expect(cruiseMarks === 0, 'Clean asphalt acceleration/cruise leaves ZERO rubber marks', `cruiseMarks=${cruiseMarks}`);
   expect(brakeMarks > 20, 'Heavy braking lockup on asphalt leaves emergent rubber skid marks', `brakeMarks=${brakeMarks}`);
 
-  // 2) Churning mud with spinning tires digs deep ruts and LOWERS effective surface mu!
-  const mudWorld = new MockWorld('mud');
-  const mudCtrl = new VehicleController();
-  const mudR = mudCtrl.createInitialState(500, 2000, 0);
-  sim(mudCtrl, mudR, mudWorld, 0.2, () => ({ ...IDLE_INPUT, pressingUp: true }));
-  const initialMudMu = mudR.debug.wheels[0]?.mu ?? 0.32;
-  sim(mudCtrl, mudR, mudWorld, 4.0, () => ({ ...IDLE_INPUT, pressingUp: true, boosting: true }));
-  const rutLevel = mudWorld.getRutAt(mudR.x, mudR.y);
-  const churnedMudMu = mudR.debug.wheels[0]?.mu ?? 0.32;
+  // 2) Deep Bog (48cm): HI-range boost digs in & triggers belly-drag; LO-range crawler sinks LESS & crawls farther!
+  const hiMudWorld = new MockWorld('mud', { x: 0, y: 0 }, { vx: 0, vy: 0 }, 48);
+  const hiMudCtrl = new VehicleController();
+  const hiMudR = hiMudCtrl.createInitialState(500, 2000, 0);
+  sim(hiMudCtrl, hiMudR, hiMudWorld, 4.5, () => ({ ...IDLE_INPUT, pressingUp: true, boosting: true }), makeCargo({ totalCargoKg: 400 }));
+  const hiSink = hiMudR.debug.sideView.frontSinkCm;
+  const hiBelly = hiMudR.debug.sideView.bellyPenetrationCm;
+  const hiRutCm = hiMudWorld.getRutDepthCm(hiMudR.x, hiMudR.y);
 
-  expect(rutLevel > 0.15, 'Spinning wheels in mud churn real terrain ruts', `rut=${rutLevel.toFixed(2)}`);
-  expect(churnedMudMu < initialMudMu - 0.02, 'Churned mud becomes measurably LESS grippy', `mu: ${initialMudMu.toFixed(3)} -> ${churnedMudMu.toFixed(3)}`);
+  const loMudWorld = new MockWorld('mud', { x: 0, y: 0 }, { vx: 0, vy: 0 }, 48);
+  const loMudCtrl = new VehicleController();
+  const loMudR = loMudCtrl.createInitialState(500, 2000, 0);
+  loMudR.lowRange = true;
+  sim(loMudCtrl, loMudR, loMudWorld, 4.5, () => ({ ...IDLE_INPUT, pressingUp: true }), makeCargo({ totalCargoKg: 400 }));
+  const loSink = loMudR.debug.sideView.frontSinkCm;
+
+  expect(hiRutCm > 15, 'Spinning wheels in deep bog excavate physical ruts (cm)', `rutDepth=${hiRutCm.toFixed(1)}cm`);
+  expect(hiBelly > 1.0, 'Loaded rover mashing HI-range in 48cm bog sinks past clearance & belly-drags', `sink=${hiSink.toFixed(1)}cm, bellyPen=${hiBelly.toFixed(1)}cm, unload=${hiMudR.debug.sideView.bellyUnloadPct.toFixed(0)}%`);
+  expect(loSink < hiSink - 2, 'LO-range crawler digs LESS deep than mashed HI-range in bog', `LO=${loSink.toFixed(1)}cm vs HI=${hiSink.toFixed(1)}cm`);
+}
+
+// ---------------------------------------------------------------------------
+// TEST 13: Universal N-Wheel Architecture (RWD / FWD / 6x6 / 10x10 AWS)
+// ---------------------------------------------------------------------------
+console.log('\n[13] Universal N-Wheel Solver (RWD, FWD, 6x6 AWD, 10x10 AWS)');
+{
+  const mudWorld = new MockWorld('mud', { x: 0, y: 0 }, { vx: 0, vy: 0 }, 46);
+
+  // 1) RWD spins ONLY rear wheels under throttle; front wheels remain un-driven!
+  const rwdCtrl = new VehicleController();
+  const rwd = rwdCtrl.createInitialState(500, 2000, 0, VEHICLE_SPECS.runner_rwd);
+  sim(rwdCtrl, rwd, mudWorld, 1.5, () => ({ ...IDLE_INPUT, pressingUp: true }));
+  const rwdFrontSpin = rwd.debug.wheels.slice(0, 2).some((w) => w.spinning);
+  const rwdRearSpin = rwd.debug.wheels.slice(2, 4).some((w) => w.spinning);
+  expect(
+    !rwdFrontSpin && rwdRearSpin,
+    '4x2 RWD spins ONLY rear wheels in mud (front axle free-rolls)',
+    `wF=${rwd.wheelSpeedF.toFixed(1)}, wR=${rwd.wheelSpeedR.toFixed(1)}`
+  );
+
+  // 2) FWD spins ONLY front wheels under throttle; rear wheels remain un-driven!
+  const fwdCtrl = new VehicleController();
+  const fwd = fwdCtrl.createInitialState(500, 2000, 0, VEHICLE_SPECS.pioneer_fwd);
+  sim(fwdCtrl, fwd, mudWorld, 1.5, () => ({ ...IDLE_INPUT, pressingUp: true }));
+  const fwdFrontSpin = fwd.debug.wheels.slice(0, 2).some((w) => w.spinning);
+  const fwdRearSpin = fwd.debug.wheels.slice(2, 4).some((w) => w.spinning);
+  expect(
+    fwdFrontSpin && !fwdRearSpin,
+    '4x2 FWD spins ONLY front wheels in mud (rear axle free-rolls)',
+    `wF=${fwd.wheelSpeedF.toFixed(1)}, wR=${fwd.wheelSpeedR.toFixed(1)}`
+  );
+
+  // 3) 6x6 AWD solves all 6 wheels with rear counter-steering
+  const sixCtrl = new VehicleController();
+  const six = sixCtrl.createInitialState(500, 2000, 0, VEHICLE_SPECS.atlas_6x6);
+  const roadWorld = new MockWorld('road');
+  sim(sixCtrl, six, roadWorld, 1.0, () => ({ ...IDLE_INPUT, pressingUp: true, steer: 1 }));
+  expect(
+    six.debug.wheels.length === 6 &&
+      six.debug.wheels[0].steerAngle > 0.1 &&
+      six.debug.wheels[4].steerAngle < -0.02,
+    '6x6 AWD simulates all 6 wheels with front-steer + rear counter-steer',
+    `wheels=${six.debug.wheels.length}, front=${((six.debug.wheels[0].steerAngle * 180) / Math.PI).toFixed(1)}°, rear=${((six.debug.wheels[4].steerAngle * 180) / Math.PI).toFixed(1)}°`
+  );
+
+  // 4) 10x10 AWS simulates all 10 wheels (twin-front + twin-rear steer) & floats higher over deep bog!
+  const tenCtrl = new VehicleController();
+  const ten = tenCtrl.createInitialState(500, 2000, 0, VEHICLE_SPECS.goliath_10x10);
+  const tenBog = new MockWorld('mud', { x: 0, y: 0 }, { vx: 0, vy: 0 }, 48);
+  ten.lowRange = true;
+  sim(tenCtrl, ten, tenBog, 2.5, () => ({ ...IDLE_INPUT, pressingUp: true, steer: 1 }), makeCargo({ totalCargoKg: 500 }));
+  const tenAvgSink = ten.wheelSinksCm.reduce((a, b) => a + b, 0) / ten.wheelSinksCm.length;
+
+  const fourCtrl = new VehicleController();
+  const four = fourCtrl.createInitialState(500, 2000, 0, VEHICLE_SPECS.r09_4x4);
+  const fourBog = new MockWorld('mud', { x: 0, y: 0 }, { vx: 0, vy: 0 }, 48);
+  four.lowRange = true;
+  sim(fourCtrl, four, fourBog, 2.5, () => ({ ...IDLE_INPUT, pressingUp: true }), makeCargo({ totalCargoKg: 500 }));
+  const fourAvgSink = four.wheelSinksCm.reduce((a, b) => a + b, 0) / four.wheelSinksCm.length;
+
+  expect(
+    ten.debug.wheels.length === 10 &&
+      ten.debug.wheels[0].steerAngle > ten.debug.wheels[2].steerAngle &&
+      ten.debug.wheels[2].steerAngle > 0 &&
+      ten.debug.wheels[8].steerAngle < 0,
+    '10x10 AWS simulates all 10 wheels with twin-front + twin-rear steering',
+    `wheels=${ten.debug.wheels.length}, A1=${((ten.debug.wheels[0].steerAngle * 180) / Math.PI).toFixed(1)}°, A2=${((ten.debug.wheels[2].steerAngle * 180) / Math.PI).toFixed(1)}°, A5=${((ten.debug.wheels[8].steerAngle * 180) / Math.PI).toFixed(1)}°`
+  );
+  expect(
+    tenAvgSink < fourAvgSink - 3,
+    '10x10 spreads 500kg load across 10 wide tires -> floats MUCH higher in 48cm bog than 4x4',
+    `10x10=${tenAvgSink.toFixed(1)}cm vs 4x4=${fourAvgSink.toFixed(1)}cm`
+  );
 }
 
 console.log(`\n=== SUMMARY: ${passed} PASSED, ${failed} FAILED ===\n`);

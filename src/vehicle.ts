@@ -1,13 +1,13 @@
-import { sampleSurfaceProps } from './surfaces.ts';
-import type { Boulder, CargoPhysics, RoadSite, TerrainType, Vec2 } from './types.ts';
+import { sampleSurfacePropsFromSoil } from './surfaces.ts';
+import type { Boulder, CargoPhysics, RoadSite, SoilSample, TerrainType, Vec2 } from './types.ts';
+import { DEFAULT_VEHICLE_SPEC, type VehicleSpec } from './vehicles.ts';
 
 export interface PhysicsWorld {
   readonly worldWidth: number;
   readonly worldHeight: number;
   readonly boulders: Boulder[];
   getTerrainAt(x: number, y: number): TerrainType;
-  getWearAt(x: number, y: number): number;
-  getRutAt(x: number, y: number): number;
+  sampleSoilAt(x: number, y: number): SoilSample;
   getRoadSiteAt(x: number, y: number): RoadSite | null;
   getSlopeGradient(x: number, y: number): Vec2;
   getRiverFlowAt(x: number, y: number): { vx: number; vy: number };
@@ -20,6 +20,7 @@ export interface PhysicsWorld {
     slipSpeed: number,
     normalLoad: number,
     groundSpeed: number,
+    wheelSinkCm: number,
     dt: number,
     hasGrader?: boolean
   ): void;
@@ -34,20 +35,57 @@ export interface VehicleInput {
 }
 
 export interface WheelDebug {
-  id: 'FL' | 'FR' | 'RL' | 'RR';
+  id: string; // e.g. 'FL','FR','RL','RR' or 'A1L'..'A5R'
+  axleIdx: number;
   wx: number;
   wy: number;
+  steerAngle: number;
+  driven: boolean;
   terrain: TerrainType;
   mu: number;
   normalLoad: number;
   wheelSpeed: number;
-  slipRatio: number; // Continuous longitudinal slip ratio sx (-1 = locked, 0 = pure roll, >0.35 = spinning)
+  slipRatio: number;
   slipVel: number;
+  sinkCm: number;
+  mudDepthCm: number;
+  bearingK: number;
   fxWorld: number;
   fyWorld: number;
-  // Strictly read-only telemetry indicators derived from emergent slipRatio
   locked: boolean;
   spinning: boolean;
+}
+
+export interface SideViewAxleTelemetry {
+  id: string;
+  rx: number;
+  sinkCm: number;
+  mudDepthCm: number;
+  bearingK: number;
+  loadRatio: number; // Live axle normalLoad / nominal dry axle load (shows squat, dive, cargo, belly-unload!)
+  wheelAngle: number;
+  radiusCm: number;
+  spinning: boolean;
+  locked: boolean;
+  driven: boolean;
+  steerFactor: number;
+}
+
+export interface SideViewTelemetry {
+  chassisLength: number;
+  clearanceCm: number;
+  wheelRadiusCm: number;
+  frontSinkCm: number;
+  rearSinkCm: number;
+  frontMudDepthCm: number;
+  rearMudDepthCm: number;
+  bellyPenetrationCm: number;
+  bellyUnloadPct: number;
+  slopePitchRad: number; // Pure terrain slope angle (ground only tilts on hills!)
+  pitchRad: number;
+  frontWheelAngle: number;
+  rearWheelAngle: number;
+  axles: SideViewAxleTelemetry[];
 }
 
 export interface VehicleDebugTelemetry {
@@ -62,9 +100,11 @@ export interface VehicleDebugTelemetry {
   lr: number;
   cgLat: number;
   wheels: WheelDebug[];
+  sideView: SideViewTelemetry;
 }
 
 export interface VehicleState {
+  spec: VehicleSpec;
   x: number;
   y: number;
   vx: number;
@@ -82,18 +122,24 @@ export interface VehicleState {
   isBraking: boolean;
   isReversing: boolean;
   brakePressure: number;
-  // Read-only HUD LEDs derived from emergent wheel slip ratios
   wheelsLocked: boolean;
   wheelsSpinning: boolean;
-  // 4 independent wheel rim surface speeds [FL, FR, RL, RR] (px/s)
-  wheelSpeeds: [number, number, number, number];
-  // Axle averages (convenience for HUD / telemetry)
+  // Arbitrary N independent wheel rim surface speeds (px/s)
+  wheelSpeeds: number[];
+  // Arbitrary N independent physical wheel sinkage depths (cm)
+  wheelSinksCm: number[];
+  // Per-axle visual wheel rotation angles (rad)
+  axleRots: number[];
+  // First/last axle convenience fields (kept in sync)
+  frontWheelRot: number;
+  rearWheelRot: number;
   wheelSpeedF: number;
   wheelSpeedR: number;
-  // ICE Powertrain
+  // ICE Powertrain & Transfer Case (HI / LO crawler)
   rpm: number;
   redlineRpm: number;
-  gear: number; // -1 = R, 0 = N, 1..5
+  gear: number; // -1 = R, 0 = N, 1..5 (HI) or 1..2 (LO)
+  lowRange: boolean;
   torquePct: number;
   shiftTimer: number;
   // Winch
@@ -120,48 +166,99 @@ export const GEAR_RATIOS: Record<number, number> = {
   5: 1.05,
 };
 
+export const LOW_RANGE_RATIOS: Record<number, number> = {
+  [-1]: -4.2,
+  0: 0,
+  1: 4.5,
+  2: 3.1,
+};
+
 export const IDLE_RPM = 900;
 export const REDLINE_RPM = 6200;
 export const FINAL_DRIVE_SCALE = 21.5;
 
-/** Authentic ICE turbodiesel torque curve (0..1): weak at idle, strong mid-range surge, rev-limiter cut at 6150 RPM */
-export function evalTorqueCurve(rpm: number): number {
-  if (rpm >= 6150) return 0;
-  const x = Math.max(IDLE_RPM, Math.min(6150, rpm));
-  const peak = 3300;
-  const spread = x < peak ? 2200 : 2850;
-  const d = (x - peak) / spread;
+/** Authentic ICE torque curve (0..1) parameterized by peak torque RPM & redline */
+export function evalTorqueCurve(
+  rpm: number,
+  peakRpm = 3300,
+  redlineRpm = REDLINE_RPM
+): number {
+  const cutRpm = redlineRpm - 50;
+  if (rpm >= cutRpm) return 0;
+  const x = Math.max(IDLE_RPM, Math.min(cutRpm, rpm));
+  const spread = x < peakRpm ? peakRpm - IDLE_RPM + 120 : redlineRpm - peakRpm;
+  const d = (x - peakRpm) / Math.max(800, spread);
   let mult = Math.max(0.42, Math.min(1.0, 1.0 - 0.56 * d * d));
-  if (x > 5850) {
-    mult *= Math.max(0, (6150 - x) / 300);
+  const softCutStart = cutRpm - 300;
+  if (x > softCutStart) {
+    mult *= Math.max(0, (cutRpm - x) / 300);
   }
   return mult;
 }
 
 /** Normalized ICE Power curve (Torque * RPM / PeakPower) */
-export function evalPowerCurve(rpm: number): number {
-  const tq = evalTorqueCurve(rpm);
-  const peakRef = evalTorqueCurve(4750) * 4750;
+export function evalPowerCurve(
+  rpm: number,
+  peakRpm = 3300,
+  redlineRpm = REDLINE_RPM
+): number {
+  const tq = evalTorqueCurve(rpm, peakRpm, redlineRpm);
+  const powerPeakRpm = Math.min(redlineRpm - 400, peakRpm + (redlineRpm - peakRpm) * 0.5);
+  const peakRef = evalTorqueCurve(powerPeakRpm, peakRpm, redlineRpm) * powerPeakRpm;
   return Math.min(1, (tq * rpm) / (peakRef || 1));
 }
 
-/**
- * Pure Pacejka Magic Formula (0..1):
- * Continuous from s=0 -> peak (~1.0 around s≈0.14..0.25) -> kinetic sliding falloff (s>=1.0).
- * Zero discrete branches for spinning or locked wheels!
- */
+/** Pure continuous Pacejka Magic Formula (zero discrete spin/lock branches!) */
 export function pacejkaMagic(s: number, B: number, C: number, E: number): number {
   const Bs = B * s;
   const val = Math.sin(C * Math.atan(Bs - E * (Bs - Math.atan(Bs))));
   return Math.max(0, val);
 }
 
+interface CompiledWheel {
+  idx: number;
+  axleIdx: number;
+  id: string;
+  rx: number;
+  ry: number;
+  isLeft: boolean;
+  steerFactor: number;
+  driveNorm: number;
+  brakeNorm: number;
+  radiusCm: number;
+  widthFactor: number;
+}
+
 export class VehicleController {
   private reverseArmed = false;
   private wasPressingDown = false;
 
-  createInitialState(x: number, y: number, angle: number): VehicleState {
+  createInitialState(
+    x: number,
+    y: number,
+    angle: number,
+    spec: VehicleSpec = DEFAULT_VEHICLE_SPEC
+  ): VehicleState {
+    const numAxles = spec.axles.length;
+    const numWheels = numAxles * 2;
+    const baseFuel = Math.round(100 * spec.fuelTankMult);
+    const axlesInit: SideViewAxleTelemetry[] = spec.axles.map((a) => ({
+      id: a.id,
+      rx: a.rx,
+      sinkCm: 0,
+      mudDepthCm: 0,
+      bearingK: 900,
+      loadRatio: 1,
+      wheelAngle: 0,
+      radiusCm: a.wheelRadiusCm ?? spec.wheelRadiusCm,
+      spinning: false,
+      locked: false,
+      driven: a.driveShare > 0,
+      steerFactor: a.steerFactor,
+    }));
+
     return {
+      spec,
       x,
       y,
       vx: 0,
@@ -172,8 +269,8 @@ export class VehicleController {
       slip: 0,
       speed: 0,
       terrain: 'road',
-      battery: 100,
-      maxBattery: 100,
+      battery: baseFuel,
+      maxBattery: baseFuel,
       signal: 1,
       isCharging: false,
       isBraking: false,
@@ -181,12 +278,17 @@ export class VehicleController {
       brakePressure: 0,
       wheelsLocked: false,
       wheelsSpinning: false,
-      wheelSpeeds: [0, 0, 0, 0],
+      wheelSpeeds: new Array<number>(numWheels).fill(0),
+      wheelSinksCm: new Array<number>(numWheels).fill(0),
+      axleRots: new Array<number>(numAxles).fill(0),
+      frontWheelRot: 0,
+      rearWheelRot: 0,
       wheelSpeedF: 0,
       wheelSpeedR: 0,
       rpm: IDLE_RPM,
-      redlineRpm: REDLINE_RPM,
+      redlineRpm: spec.redlineRpm,
       gear: 0,
+      lowRange: false,
       torquePct: 0,
       shiftTimer: 0,
       winchTarget: null,
@@ -199,10 +301,26 @@ export class VehicleController {
         engineTorquePct: 0,
         enginePowerPct: 0,
         engineBrakeForce: 0,
-        lf: 12.5,
-        lr: 12.5,
+        lf: spec.axles[0]?.rx ?? 12.5,
+        lr: Math.abs(spec.axles[numAxles - 1]?.rx ?? 12.5),
         cgLat: 0,
         wheels: [],
+        sideView: {
+          chassisLength: spec.length,
+          clearanceCm: spec.clearanceCm,
+          wheelRadiusCm: spec.wheelRadiusCm,
+          frontSinkCm: 0,
+          rearSinkCm: 0,
+          frontMudDepthCm: 0,
+          rearMudDepthCm: 0,
+          bellyPenetrationCm: 0,
+          bellyUnloadPct: 0,
+          slopePitchRad: 0,
+          pitchRad: 0,
+          frontWheelAngle: 0,
+          rearWheelAngle: 0,
+          axles: axlesInit,
+        },
       },
     };
   }
@@ -210,6 +328,56 @@ export class VehicleController {
   resetControls() {
     this.reverseArmed = false;
     this.wasPressingDown = false;
+  }
+
+  /** Compile arbitrary N-axle spec into flat normalized wheel array */
+  private compileWheels(spec: VehicleSpec, treadLevel: number): CompiledWheel[] {
+    let totalDrive = 0;
+    let totalBrake = 0;
+    for (const a of spec.axles) {
+      totalDrive += Math.max(0, a.driveShare);
+      totalBrake += Math.max(0, a.brakeShare);
+    }
+    const safeDrive = totalDrive > 0 ? totalDrive : 1;
+    const safeBrake = totalBrake > 0 ? totalBrake : 1;
+
+    const wheels: CompiledWheel[] = [];
+    let idx = 0;
+    for (let ai = 0; ai < spec.axles.length; ai++) {
+      const a = spec.axles[ai];
+      const drivePerWheel = (Math.max(0, a.driveShare) / safeDrive) * 0.5;
+      const brakePerWheel = (Math.max(0, a.brakeShare) / safeBrake) * 0.5;
+      const radiusCm = (a.wheelRadiusCm ?? spec.wheelRadiusCm) + treadLevel * 3.0;
+      const widthFactor = (a.tireWidthFactor ?? spec.tireWidthFactor) * (1 + treadLevel * 0.16);
+
+      wheels.push({
+        idx: idx++,
+        axleIdx: ai,
+        id: `${a.id}L`,
+        rx: a.rx,
+        ry: -a.halfTrack,
+        isLeft: true,
+        steerFactor: a.steerFactor,
+        driveNorm: drivePerWheel,
+        brakeNorm: brakePerWheel,
+        radiusCm,
+        widthFactor,
+      });
+      wheels.push({
+        idx: idx++,
+        axleIdx: ai,
+        id: `${a.id}R`,
+        rx: a.rx,
+        ry: a.halfTrack,
+        isLeft: false,
+        steerFactor: a.steerFactor,
+        driveNorm: drivePerWheel,
+        brakeNorm: brakePerWheel,
+        radiusCm,
+        widthFactor,
+      });
+    }
+    return wheels;
   }
 
   step(
@@ -224,7 +392,25 @@ export class VehicleController {
     antennaBonus: number,
     hasGrader: boolean
   ): VehicleStepResult {
+    const spec = r.spec ?? DEFAULT_VEHICLE_SPEC;
     const { pressingUp, pressingDown, steer, boosting } = input;
+
+    // Ensure dynamic arrays match spec (in case spec was swapped externally)
+    const numAxles = spec.axles.length;
+    const numWheels = numAxles * 2;
+    if (r.wheelSpeeds.length !== numWheels) {
+      r.wheelSpeeds = new Array<number>(numWheels).fill(0);
+    }
+    if (r.wheelSinksCm.length !== numWheels) {
+      r.wheelSinksCm = new Array<number>(numWheels).fill(0);
+    }
+    if (r.axleRots.length !== numAxles) {
+      r.axleRots = new Array<number>(numAxles).fill(0);
+    }
+    if (!spec.hasLowRange && r.lowRange) {
+      r.lowRange = false;
+    }
+    r.redlineRpm = spec.redlineRpm;
 
     r.terrain = world.getTerrainAt(r.x, r.y);
     r.signal = world.getSignalStrength(r.x, r.y, antennaBonus);
@@ -233,10 +419,6 @@ export class VehicleController {
     const signalFactor =
       r.signal > 0.25 ? 1 : r.signal > 0.04 ? 0.45 + r.signal * 2 : 0.12;
 
-    // Brake & reverse state machine:
-    // - Forward + S -> brakes to 0; release & press S again to reverse.
-    // - Reversing + release S -> auto-applies smooth brakes.
-    // - Reversing + W -> immediately applies forward drive torque.
     const fwdXNow = Math.cos(r.angle);
     const fwdYNow = Math.sin(r.angle);
     const vLongNow = r.vx * fwdXNow + r.vy * fwdYNow;
@@ -263,26 +445,49 @@ export class VehicleController {
       r.brakePressure = Math.max(0, r.brakePressure - dt * 5.2);
     }
 
-    // Mass, CG, wheelbase & track width
-    const mass = cargoPhys.massRatio;
-    const wheelbase = 25;
-    const halfTrack = 10;
-    const lf = Math.max(6.5, Math.min(18.5, wheelbase * 0.5 - cargoPhys.cgLong * 5.6));
-    const lr = wheelbase - lf;
-    const Iz = mass * 235 * cargoPhys.inertiaFactor;
+    // Physical vehicle geometry & mass (normalized to 600kg = 1.0 reference unit)
+    const wheels = this.compileWheels(spec, treadLevel);
+    const mass = spec.dryMassKg / 600 + cargoPhys.totalCargoKg / 600;
+    const clearanceCm = spec.clearanceCm + treadLevel * 3.8;
+    const wheelRadiusCm = spec.wheelRadiusCm + treadLevel * 3.0;
+
+    let minRx = Infinity;
+    let maxRx = -Infinity;
+    let sumRx = 0;
+    for (const w of wheels) {
+      if (w.rx < minRx) minRx = w.rx;
+      if (w.rx > maxRx) maxRx = w.rx;
+      sumRx += w.rx;
+    }
+    const span = Math.max(12, maxRx - minRx);
+    const meanRx = sumRx / numWheels;
+    let sumRxVar = 0;
+    for (const w of wheels) {
+      const d = w.rx - meanRx;
+      sumRxVar += d * d;
+    }
+    const safeRxVar = Math.max(10, sumRxVar);
+
+    // CG shift from arranged cargo crates along chassis length
+    const cgShiftX = Math.max(-span * 0.28, Math.min(span * 0.28, cargoPhys.cgLong * (span * 0.224)));
+    const lf = Math.max(4, maxRx - cgShiftX);
+    const lr = Math.max(4, cgShiftX - minRx);
+    const Iz = mass * 235 * spec.inertiaScale * cargoPhys.inertiaFactor;
     const cgLat = cargoPhys.cgLat;
 
-    // Smart Sim-Racing Keyboard Steering (speed-sensitive lock, tap precision, counter-steer & caster)
+    // Smart Sim-Racing Speed-Sensitive Keyboard Steering
     const groundSpeed = Math.hypot(r.vx, r.vy);
     const speedT = Math.max(0, Math.min(1, (groundSpeed - 30) / 165));
     const smoothSpeedT = speedT * speedT * (3 - 2 * speedT);
-    const baseMaxSteer = (0.68 - smoothSpeedT * 0.47) * (0.65 + 0.35 * signalFactor);
+    const hiLockRatio = 0.31; // narrows to ~31% lock at highway speeds
+    const baseMaxSteer =
+      spec.maxSteerRad * (1 - smoothSpeedT * (1 - hiLockRatio)) * (0.65 + 0.35 * signalFactor);
 
     const slipRad = groundSpeed > 25 ? Math.atan2(vLatNow, Math.abs(vLongNow) + 12) : 0;
     const isCounterSteering =
       steer !== 0 && Math.sign(steer) === Math.sign(slipRad) && Math.abs(slipRad) > 0.12;
     const counterSteerBonus = isCounterSteering ? Math.min(0.28, Math.abs(slipRad) * 0.65) : 0;
-    const maxSteer = Math.min(0.68, baseMaxSteer + counterSteerBonus);
+    const maxSteer = Math.min(spec.maxSteerRad, baseMaxSteer + counterSteerBonus);
 
     const casterAngle =
       steer === 0 && Math.abs(vLongNow) > 45
@@ -300,30 +505,40 @@ export class VehicleController {
     const hasFuel = r.battery > 0.5;
     const drivingThrottle = pressingUp || r.isReversing;
 
-    // Automatic gearbox selection & shift timer
+    // Automatic Gearbox + Transfer Case (HI: 1..5, LO: L1..L2 governed crawler)
     if (r.shiftTimer > 0) r.shiftTimer = Math.max(0, r.shiftTimer - dt);
+    const maxGear = r.lowRange ? 2 : 5;
+    const ratios = r.lowRange ? LOW_RANGE_RATIOS : GEAR_RATIOS;
 
     if (r.isReversing) {
       r.gear = -1;
     } else if (pressingUp) {
       if (r.gear <= 0) r.gear = 1;
+      if (r.gear > maxGear) r.gear = maxGear;
     } else if (Math.abs(vLongNow) < 4 && !drivingThrottle) {
       r.gear = 0;
     } else if (vLongNow > 6 && r.gear <= 0) {
       r.gear = 1;
+    } else if (r.gear > maxGear) {
+      r.gear = maxGear;
     }
 
-    const activeRatio = GEAR_RATIOS[r.gear] ?? 0;
+    const activeRatio = ratios[r.gear] ?? 0;
     const isShiftingCut = r.shiftTimer > 0;
 
-    // Engine RPM coupled to signed wheel shaft speed in the active gear's direction
-    // (When rolling backward and slamming 1st gear, torque converter stalls near peak torque ~2600 RPM instead of hitting rev limiter!)
-    const avgFrontW = 0.5 * (r.wheelSpeeds[0] + r.wheelSpeeds[1]);
-    const avgRearW = 0.5 * (r.wheelSpeeds[2] + r.wheelSpeeds[3]);
+    // Universal driven-wheel weighted average speed for ICE RPM & Torque Converter
+    let drivenWheelSpeedSum = 0;
+    for (const w of wheels) {
+      if (w.driveNorm > 0) {
+        drivenWheelSpeedSum += w.driveNorm * r.wheelSpeeds[w.idx];
+      }
+    }
     const signedWheelSpeed =
-      activeRatio !== 0 ? (0.4 * avgFrontW + 0.6 * avgRearW) * Math.sign(activeRatio) : 0;
-    const shaftRpm = Math.max(0, signedWheelSpeed) * Math.abs(activeRatio) * FINAL_DRIVE_SCALE;
-    const converterStallRpm = signedWheelSpeed < -6 ? 2800 : 1850;
+      activeRatio !== 0 ? drivenWheelSpeedSum * Math.sign(activeRatio) : 0;
+    const rpmScale = spec.redlineRpm / REDLINE_RPM;
+    const shaftRpm =
+      Math.max(0, signedWheelSpeed) * Math.abs(activeRatio) * FINAL_DRIVE_SCALE * rpmScale;
+    const converterStallRpm = signedWheelSpeed < -6 ? 2800 : r.lowRange ? 1550 : 1850;
     let targetRpm = IDLE_RPM;
     if (r.gear !== 0) {
       targetRpm = drivingThrottle
@@ -334,13 +549,21 @@ export class VehicleController {
     const rpmLerp = isShiftingCut ? 12 : drivingThrottle ? 10 : 6;
     r.rpm += (targetRpm - r.rpm) * Math.min(1, dt * rpmLerp);
 
-    // Automatic upshift / downshift with hysteresis (prevent shift hunting if ground speed hasn't caught up to shaft speed)
-    const groundEquivRpm = Math.abs(vLongNow) * Math.abs(activeRatio) * FINAL_DRIVE_SCALE;
+    const groundEquivRpm =
+      Math.abs(vLongNow) * Math.abs(activeRatio) * FINAL_DRIVE_SCALE * rpmScale;
     if (r.gear >= 1 && r.shiftTimer <= 0) {
-      const upshiftRpm = boosting ? 5450 : 4750;
-      const downshiftRpm = drivingThrottle ? 2550 : 1850;
-      // Upshift based on BOTH engine RPM and actual road speed (real transmission output-shaft speed sensor!)
-      if (r.rpm >= upshiftRpm && groundEquivRpm >= upshiftRpm * 0.85 && r.gear < 5 && vLongNow > 12) {
+      const upshiftRpm = r.lowRange
+        ? spec.redlineRpm * 0.66
+        : boosting
+        ? spec.redlineRpm * 0.88
+        : spec.redlineRpm * 0.766;
+      const downshiftRpm = drivingThrottle ? spec.redlineRpm * 0.41 : spec.redlineRpm * 0.3;
+      if (
+        r.rpm >= upshiftRpm &&
+        groundEquivRpm >= upshiftRpm * 0.85 &&
+        r.gear < maxGear &&
+        vLongNow > 12
+      ) {
         r.gear++;
         r.shiftTimer = 0.15;
       } else if (r.rpm <= downshiftRpm && r.gear > 1) {
@@ -349,31 +572,35 @@ export class VehicleController {
       }
     }
 
-    const curveMult = evalTorqueCurve(r.rpm);
-    const boostMult = boosting && hasFuel ? 1.32 : 1.0;
+    const curveMult = evalTorqueCurve(r.rpm, spec.peakTorqueRpm, spec.redlineRpm);
+    const boostMult = !r.lowRange && boosting && hasFuel ? 1.32 : 1.0;
     r.torquePct = drivingThrottle && !isShiftingCut && hasFuel ? curveMult : 0;
 
-    // Real automatic transmission Hydraulic Torque Converter multiplication:
-    // At cruise (turbine ≈ engine RPM), converter locks at 1.0x.
-    // At stall or when slamming 1st gear while rolling backward, stator multiplies torque up to ~1.9x!
-    const turbineRpm = signedWheelSpeed * Math.abs(activeRatio) * FINAL_DRIVE_SCALE;
+    // Hydraulic Torque Converter stall multiplication
+    const turbineRpm = signedWheelSpeed * Math.abs(activeRatio) * FINAL_DRIVE_SCALE * rpmScale;
     const convRatio = Math.max(-0.8, Math.min(1.0, turbineRpm / Math.max(IDLE_RPM, r.rpm)));
     const converterMult = convRatio < 0.82 ? 1 + (0.82 - convRatio) * 0.55 : 1.0;
+    const lowRangeThrottleGovernor = r.lowRange ? 0.52 : 1.0;
 
     const engineDriveForce =
       drivingThrottle && hasFuel && !isShiftingCut && activeRatio !== 0
-        ? 112 * curveMult * converterMult * boostMult * signalFactor * activeRatio
+        ? 112 *
+          spec.engineForceScale *
+          lowRangeThrottleGovernor *
+          curveMult *
+          converterMult *
+          boostMult *
+          signalFactor *
+          activeRatio
         : 0;
 
     const slope = world.getSlopeGradient(r.x, r.y);
     const slopeStrength = 1350 * mass * (1 - treadLevel * 0.14 * 0.45);
 
-    // 4-Wheel Sub-Stepped Continuous Pacejka + VLSD Physics (6 sub-steps for crisp stability)
+    // Universal N-Wheel Sub-Stepped Continuous Pacejka + Terramechanics Solver
     const subSteps = 6;
     const subDt = dt / subSteps;
     const gN = mass * 340;
-    const baseWf = lr / wheelbase;
-    const baseWr = lf / wheelbase;
     const baseWLeft = Math.max(0.25, Math.min(0.75, 0.5 - cgLat * 0.42));
     const baseWRight = 1 - baseWLeft;
 
@@ -381,21 +608,19 @@ export class VehicleController {
     let avgPowerMult = 0;
     let lastDustColor = 'rgba(140, 145, 138, 0.45)';
     let lastEngineBrake = 0;
+    let lastBellyPen = 0;
+    let lastBellyUnloadPct = 0;
     let lastWheelsDebug: WheelDebug[] = [];
 
-    const wheelDefs: {
-      idx: number;
-      id: 'FL' | 'FR' | 'RL' | 'RR';
-      rx: number;
-      ry: number;
-      isFront: boolean;
-      isLeft: boolean;
-    }[] = [
-      { idx: 0, id: 'FL', rx: lf, ry: -halfTrack, isFront: true, isLeft: true },
-      { idx: 1, id: 'FR', rx: lf, ry: halfTrack, isFront: true, isLeft: false },
-      { idx: 2, id: 'RL', rx: -lr, ry: -halfTrack, isFront: false, isLeft: true },
-      { idx: 3, id: 'RR', rx: -lr, ry: halfTrack, isFront: false, isLeft: false },
-    ];
+    const wheelDriveTorque = new Array<number>(numWheels).fill(0);
+    const wheelBrakeTorque = new Array<number>(numWheels).fill(0);
+    const wheelGrossLoads = new Array<number>(numWheels).fill(0);
+
+    // Count driven axles to know whether center VLSD applies
+    let drivenAxleCount = 0;
+    for (const a of spec.axles) {
+      if (a.driveShare > 0) drivenAxleCount++;
+    }
 
     for (let step = 0; step < subSteps; step++) {
       const fwdX = Math.cos(r.angle);
@@ -405,54 +630,81 @@ export class VehicleController {
 
       const vLong = r.vx * fwdX + r.vy * fwdY;
       const vLat = r.vx * rightX + r.vy * rightY;
-      const cosS = Math.cos(r.steerAngle);
-      const sinS = Math.sin(r.steerAngle);
 
       const holdingBrakeStop = brakingFromForward && Math.abs(vLong) <= 8;
       const brakeActive =
         !holdingBrakeStop && !drivingThrottle && r.brakePressure > 0.02 && Math.abs(vLong) > 6;
       const brakeTotal = brakeActive ? 620 * mass * r.brakePressure : 0;
 
-      // Dynamic longitudinal & lateral weight transfer
+      // Chassis Belly Contact / High-Centering across all N wheels
+      let sumSink = 0;
+      for (let i = 0; i < numWheels; i++) sumSink += r.wheelSinksCm[i];
+      const avgSinkCm = sumSink / numWheels;
+      const bellyPenCm = Math.max(0, avgSinkCm - clearanceCm);
+      const bellyUnloadFrac = Math.min(0.68, bellyPenCm * 0.055);
+      const tireWeightFactor = 1 - bellyUnloadFrac;
+      lastBellyPen = bellyPenCm;
+      lastBellyUnloadPct = bellyUnloadFrac * 100;
+
+      // Universal N-Wheel Weight Distribution (exact rigid-body moment equilibrium!)
       const approxLongForce = brakeActive ? -Math.sign(vLong) * brakeTotal : engineDriveForce;
       const longTransfer = Math.max(-0.18, Math.min(0.18, -(approxLongForce / (gN + 1)) * 0.19));
-      const wf = baseWf + longTransfer;
-      const wr = baseWr - longTransfer;
+      const targetLongMoment = cgShiftX + longTransfer * span;
+      const longSlopeK = (targetLongMoment - meanRx) / safeRxVar;
       const latTransfer = Math.max(-0.14, Math.min(0.14, (vLong * r.omega) / 1400));
 
-      // ICE compression braking off-throttle (rear-biased 20/80 for natural lift-off turn-in!)
+      const leftSideFrac = Math.max(0.18, baseWLeft - latTransfer);
+      const rightSideFrac = Math.max(0.18, baseWRight + latTransfer);
+
+      let loadWeightSum = 0;
+      for (const w of wheels) {
+        const fLong = Math.max(0.08 / numWheels, 1 / numWheels + longSlopeK * (w.rx - meanRx));
+        const fSide = w.isLeft ? leftSideFrac * 2 : rightSideFrac * 2;
+        const rawW = fLong * fSide;
+        wheelGrossLoads[w.idx] = rawW;
+        loadWeightSum += rawW;
+      }
+      const loadNorm = gN / (loadWeightSum || 1);
+      for (let i = 0; i < numWheels; i++) {
+        wheelGrossLoads[i] *= loadNorm;
+      }
+
+      // ICE Engine Compression Braking
       const engineBrake =
         !drivingThrottle && !r.isBraking && activeRatio !== 0 && Math.abs(vLong) > 6
-          ? -Math.sign(vLong) * (r.rpm / REDLINE_RPM) * 34 * Math.abs(activeRatio)
+          ? -Math.sign(vLong) * (r.rpm / r.redlineRpm) * 34 * spec.engineForceScale * Math.abs(activeRatio)
           : 0;
       lastEngineBrake = engineBrake;
 
-      // Real Viscous Limited-Slip Differential (VLSD) torque distribution across 4 independent wheels!
-      // Base AWD split: 40% Front (20% FL, 20% FR) / 60% Rear (30% RL, 30% RR)
-      const axleDriveF = engineDriveForce * 0.4 + engineBrake * 0.2;
-      const axleDriveR = engineDriveForce * 0.6 + engineBrake * 0.8;
+      // Universal N-Wheel Drive, Brake & VLSD Torque Allocation
+      const vlsdAxleK = r.lowRange ? spec.vlsdAxleK * 2.2 : spec.vlsdAxleK;
+      const vlsdCenterK = r.lowRange ? spec.vlsdCenterK * 2.6 : spec.vlsdCenterK;
 
-      // Viscous clutch between L/R wheels on each axle transfers torque from fast-spinning wheel to slower wheel
-      const vlsdK = 1.45;
-      const vlsdF = (r.wheelSpeeds[1] - r.wheelSpeeds[0]) * vlsdK;
-      const vlsdR = (r.wheelSpeeds[3] - r.wheelSpeeds[2]) * vlsdK;
-      // Mild center viscous coupling between front and rear axles
-      const wAvgF = 0.5 * (r.wheelSpeeds[0] + r.wheelSpeeds[1]);
-      const wAvgR = 0.5 * (r.wheelSpeeds[2] + r.wheelSpeeds[3]);
-      const centerVlsd = (wAvgR - wAvgF) * 0.9;
+      let stepDrivenMean = 0;
+      if (drivenAxleCount > 1 && vlsdCenterK > 0) {
+        for (const w of wheels) {
+          if (w.driveNorm > 0) stepDrivenMean += w.driveNorm * r.wheelSpeeds[w.idx];
+        }
+      }
 
-      const wheelDriveTorque = [
-        axleDriveF * 0.5 + vlsdF + centerVlsd * 0.5, // FL
-        axleDriveF * 0.5 - vlsdF + centerVlsd * 0.5, // FR
-        axleDriveR * 0.5 + vlsdR - centerVlsd * 0.5, // RL
-        axleDriveR * 0.5 - vlsdR - centerVlsd * 0.5, // RR
-      ];
-      const wheelBrakeTorque = [
-        brakeActive ? brakeTotal * 0.31 : 0, // FL (62% front bias)
-        brakeActive ? brakeTotal * 0.31 : 0, // FR
-        brakeActive ? brakeTotal * 0.19 : 0, // RL (38% rear bias)
-        brakeActive ? brakeTotal * 0.19 : 0, // RR
-      ];
+      for (const w of wheels) {
+        let trq = w.driveNorm * (engineDriveForce + engineBrake);
+        if (w.driveNorm > 0 && drivenAxleCount > 1 && vlsdCenterK > 0) {
+          trq += (stepDrivenMean - r.wheelSpeeds[w.idx]) * vlsdCenterK;
+        }
+        wheelDriveTorque[w.idx] = trq;
+        wheelBrakeTorque[w.idx] = brakeActive ? brakeTotal * w.brakeNorm : 0;
+      }
+
+      // Cross-axle Left <-> Right VLSD on every driven axle
+      for (let ai = 0; ai < numAxles; ai++) {
+        if (spec.axles[ai].driveShare <= 0) continue;
+        const li = ai * 2;
+        const ri = ai * 2 + 1;
+        const vlsdLR = (r.wheelSpeeds[ri] - r.wheelSpeeds[li]) * vlsdAxleK;
+        wheelDriveTorque[li] += vlsdLR;
+        wheelDriveTorque[ri] -= vlsdLR;
+      }
 
       let sumFxLocal = 0;
       let sumFyLocal = 0;
@@ -464,18 +716,71 @@ export class VehicleController {
       let waterFlowY = 0;
       const stepWheelsDebug: WheelDebug[] = [];
 
-      const wheelInertia = 0.09; // Per-wheel rotational inertia (4 independent wheels!)
-      const maxWheelSpd = activeRatio !== 0 ? 290 / Math.abs(activeRatio) : 260;
+      const wheelInertia = 0.09;
+      const maxWheelSpd = r.lowRange
+        ? r.gear === 2
+          ? 58
+          : 36
+        : activeRatio !== 0
+        ? (290 / Math.abs(activeRatio)) * rpmScale
+        : 260;
 
-      for (const w of wheelDefs) {
+      for (const w of wheels) {
         const wx = r.x + w.rx * fwdX + w.ry * rightX;
         const wy = r.y + w.rx * fwdY + w.ry * rightY;
+        const wheelSteer = r.steerAngle * w.steerFactor;
+        const cosS = Math.cos(wheelSteer);
+        const sinS = Math.sin(wheelSteer);
 
-        const wt = world.getTerrainAt(wx, wy);
-        const wear = world.getWearAt(wx, wy);
-        const rut = world.getRutAt(wx, wy);
+        const soil = world.sampleSoilAt(wx, wy);
+        if (soil.terrain === 'water') {
+          const fl = world.getRiverFlowAt(wx, wy);
+          waterWheels++;
+          waterFlowX += fl.vx;
+          waterFlowY += fl.vy;
+        }
+
+        const grossWheelLoad = wheelGrossLoads[w.idx];
+        const normalLoad = grossWheelLoad * tireWeightFactor;
+
+        // Patch velocity in chassis frame -> rotated into THIS wheel's steering frame
+        const vPatchLong = vLong - r.omega * w.ry;
+        const vPatchLat = vLat + r.omega * (w.rx - cgShiftX);
+        const vWheelLong = vPatchLong * cosS + vPatchLat * sinS;
+        const vWheelLat = -vPatchLong * sinS + vPatchLat * cosS;
+
+        const wSpeed = r.wheelSpeeds[w.idx];
+        const slipVelLong = wSpeed - vWheelLong;
+
+        // === REAL BEKKER-WONG WHEEL SINKAGE & SLIP EXCAVATION (cm) ===
+        let curSink = r.wheelSinksCm[w.idx];
+        if (soil.mudDepthCm <= 0.5) {
+          curSink = Math.max(0, curSink - 80 * subDt);
+        } else {
+          const bekkerCm = Math.min(
+            soil.mudDepthCm,
+            Math.pow(grossWheelLoad / (soil.bearingK * w.widthFactor * 0.16), 0.72) * 2.2
+          );
+          const baselineSink = Math.min(soil.mudDepthCm, Math.max(soil.rutDepthCm, bekkerCm));
+          if (curSink > soil.mudDepthCm) {
+            curSink += (soil.mudDepthCm - curSink) * Math.min(1, subDt * 10.0);
+          } else if (curSink < baselineSink) {
+            curSink += (baselineSink - curSink) * Math.min(1, subDt * 4.5);
+          } else {
+            const lowSlipClimb = Math.max(0, 1 - Math.abs(slipVelLong) / 22);
+            const rollClimbRate = Math.min(3.8, Math.abs(vWheelLong) / 14) * lowSlipClimb;
+            curSink += (baselineSink - curSink) * Math.min(1, subDt * rollClimbRate);
+          }
+          const excessSlip = Math.max(0, Math.abs(slipVelLong) - 10);
+          const softFactor = Math.max(0, 1 - soil.bearingK / 220);
+          const excavateCm =
+            excessSlip * 0.45 * softFactor * (1 - curSink / Math.max(1, soil.mudDepthCm)) * subDt;
+          curSink = Math.min(soil.mudDepthCm, curSink + excavateCm);
+        }
+        r.wheelSinksCm[w.idx] = curSink;
+
         let gravelComp = 0.75;
-        if (wt === 'gravel') {
+        if (soil.terrain === 'gravel') {
           const site = world.getRoadSiteAt(wx, wy);
           if (site) {
             gravelComp =
@@ -486,42 +791,14 @@ export class VehicleController {
                 : 0.5;
           }
         }
-        if (wt === 'water') {
-          const fl = world.getRiverFlowAt(wx, wy);
-          waterWheels++;
-          waterFlowX += fl.vx;
-          waterFlowY += fl.vy;
-        }
+        const surf = sampleSurfacePropsFromSoil(soil, curSink, treadLevel, gravelComp);
+        stepPowerMult += surf.powerMult / numWheels;
+        if (w.axleIdx === numAxles - 1) lastDustColor = surf.dustColor;
 
-        const surf = sampleSurfaceProps(wt, wear, treadLevel, gravelComp, rut);
-        stepPowerMult += surf.powerMult * 0.25;
-        if (!w.isFront) lastDustColor = surf.dustColor;
-
-        // Per-wheel normal load with tire load sensitivity
-        const axleFrac = w.isFront ? wf : wr;
-        const sideFrac = w.isLeft
-          ? Math.max(0.18, baseWLeft - latTransfer)
-          : Math.max(0.18, baseWRight + latTransfer);
-        const normalLoad = gN * axleFrac * sideFrac;
         const loadSens = Math.pow(Math.max(0.5, normalLoad / 85), -0.14);
         const maxStaticGrip = surf.mu * loadSens * normalLoad;
 
-        // Contact patch velocity in steered wheel frame
-        const vPatchLong = vLong - r.omega * w.ry;
-        const vPatchLat = vLat + r.omega * w.rx;
-        const vWheelLong = w.isFront
-          ? vPatchLong * cosS + vPatchLat * sinS
-          : vPatchLong;
-        const vWheelLat = w.isFront
-          ? -vPatchLong * sinS + vPatchLat * cosS
-          : vPatchLat;
-
-        const wSpeed = r.wheelSpeeds[w.idx];
-        const slipVelLong = wSpeed - vWheelLong;
-
         // === PURE CONTINUOUS COMBINED-SLIP PACEJKA MAGIC FORMULA ===
-        // ZERO if(isLocked) / ZERO if(isSpinning) branches!
-        // Wheelspin, brake lockup, power-on understeer, lift-off turn-in & drifting ALL emerge naturally!
         let tireFx = 0;
         let fyWheel = 0;
         let sx = 0;
@@ -529,8 +806,8 @@ export class VehicleController {
 
         if (holdingBrakeStop) {
           r.wheelSpeeds[w.idx] = 0;
-          tireFx = -vWheelLong * 18 * mass;
-          fyWheel = -vWheelLat * 14 * mass;
+          tireFx = -vWheelLong * (18 / (numWheels / 4)) * mass;
+          fyWheel = -vWheelLat * (14 / (numWheels / 4)) * mass;
         } else {
           const vReg = 18;
           const vDenomLong = Math.max(Math.abs(vWheelLong), Math.abs(wSpeed), vReg);
@@ -546,11 +823,9 @@ export class VehicleController {
             fyWheel = fTotal * (sy / sMag);
           }
 
-          // Integrate THIS wheel's own independent angular velocity from drive, brake & tire-ground reaction!
           const netTorque = wheelDriveTorque[w.idx] - tireFx;
           let nextW = wSpeed + (netTorque / wheelInertia) * subDt;
 
-          // Caliper friction opposes wheel rotation & clamps cleanly at 0 (natural wheel lockup!)
           const bTrq = wheelBrakeTorque[w.idx];
           if (bTrq > 0) {
             const decel = (bTrq / wheelInertia) * subDt;
@@ -565,27 +840,29 @@ export class VehicleController {
           peakSlip = Math.max(peakSlip, Math.min(1, sMag));
         }
 
-        // Rolling & viscous surface drag acting on chassis (separate from tire-ground torque reaction!)
+        // Physical Bulldozing Resistance (bow wave of soil of depth curSink!)
+        const wheelShareScale = 4 / numWheels;
+        const bulldozeMag = curSink > 2 ? Math.pow(curSink, 1.32) * 0.24 * wheelShareScale : 0;
+        const bulldozeFx = Math.tanh(vWheelLong / 12) * bulldozeMag;
+
         const rollDrag =
-          vWheelLong * (surf.rollRes * 0.011) +
-          vWheelLong * Math.abs(vWheelLong) * (surf.viscDrag * 0.25);
-        sumRoll += surf.rollRes * 0.25;
+          (vWheelLong * (surf.rollRes * 0.011) +
+            vWheelLong * Math.abs(vWheelLong) * (surf.viscDrag * 0.25)) *
+            wheelShareScale +
+          bulldozeFx;
+        sumRoll += surf.rollRes / numWheels;
 
         const fxWheel = tireFx - rollDrag;
-        const fyWheelFinal = fyWheel - vWheelLat * (surf.viscDrag * 4.5);
+        const fyWheelFinal =
+          fyWheel - vWheelLat * (surf.viscDrag * 4.5 * wheelShareScale + bulldozeMag * 0.025);
 
-        const fxChassis = w.isFront
-          ? fxWheel * cosS - fyWheelFinal * sinS
-          : fxWheel;
-        const fyChassis = w.isFront
-          ? fxWheel * sinS + fyWheelFinal * cosS
-          : fyWheelFinal;
+        const fxChassis = fxWheel * cosS - fyWheelFinal * sinS;
+        const fyChassis = fxWheel * sinS + fyWheelFinal * cosS;
 
         sumFxLocal += fxChassis;
         sumFyLocal += fyChassis;
-        sumTorque += w.rx * fyChassis - 0.52 * w.ry * fxChassis;
+        sumTorque += (w.rx - cgShiftX) * fyChassis - 0.52 * w.ry * fxChassis;
 
-        // Per-wheel emergent terrain deformation & tire marks + read-only telemetry snapshot
         if (step === subSteps - 1) {
           const patchSpd = Math.hypot(vPatchLong, vPatchLat);
           const slipSpeed = Math.hypot(slipVelLong, vWheelLat);
@@ -594,8 +871,9 @@ export class VehicleController {
             wy,
             sMag,
             slipSpeed,
-            normalLoad,
+            grossWheelLoad,
             patchSpd,
+            curSink,
             dt,
             hasGrader
           );
@@ -607,14 +885,20 @@ export class VehicleController {
             !brakeActive && drivingThrottle && sx > 0.36 && Math.abs(slipVelLong) > 18;
           stepWheelsDebug.push({
             id: w.id,
+            axleIdx: w.axleIdx,
             wx,
             wy,
-            terrain: wt,
+            steerAngle: wheelSteer,
+            driven: w.driveNorm > 0,
+            terrain: soil.terrain,
             mu: surf.mu,
             normalLoad,
             wheelSpeed: r.wheelSpeeds[w.idx],
             slipRatio: sx,
             slipVel: slipVelLong,
+            sinkCm: curSink,
+            mudDepthCm: soil.mudDepthCm,
+            bearingK: soil.bearingK,
             fxWorld,
             fyWorld,
             locked: obsLocked,
@@ -626,6 +910,17 @@ export class VehicleController {
       if (step === subSteps - 1) lastWheelsDebug = stepWheelsDebug;
       avgPowerMult = stepPowerMult;
 
+      // Physical Chassis Belly-Drag / Suction Resistance when high-centered
+      if (bellyPenCm > 0.2) {
+        const bellySupportN = gN * bellyUnloadFrac;
+        const bellyDragMag = bellySupportN * 0.52 + bellyPenCm * 8.5;
+        const vMag = Math.hypot(vLong, vLat);
+        if (vMag > 1.5) {
+          sumFxLocal -= (vLong / vMag) * bellyDragMag * Math.min(1, vMag / 8);
+          sumFyLocal -= (vLat / vMag) * bellyDragMag * Math.min(1, vMag / 8);
+        }
+      }
+
       if (!drivingThrottle && !r.isBraking && Math.abs(vLong) < 16) {
         sumFxLocal -= vLong * sumRoll * 0.14;
       }
@@ -636,9 +931,8 @@ export class VehicleController {
       worldFx -= slope.x * slopeStrength;
       worldFy -= slope.y * slopeStrength;
 
-      // Relative-velocity hydrodynamic river push
       if (waterWheels > 0) {
-        const immersion = waterWheels / 4;
+        const immersion = waterWheels / numWheels;
         const avgFlowX = waterFlowX / waterWheels;
         const avgFlowY = waterFlowY / waterWheels;
         const vRelX = avgFlowX - r.vx;
@@ -653,7 +947,7 @@ export class VehicleController {
         const wdx = r.winchTarget.x - r.x;
         const wdy = r.winchTarget.y - r.y;
         const wdist = Math.hypot(wdx, wdy) || 1;
-        const pull = (390 + winchLevel * 90) * mass;
+        const pull = (420 + winchLevel * 95) * mass;
         const wfx = (wdx / wdist) * pull;
         const wfy = (wdy / wdist) * pull;
         worldFx += wfx;
@@ -676,22 +970,54 @@ export class VehicleController {
       r.y = Math.max(24, Math.min(world.worldHeight - 24, r.y + r.vy * subDt));
     }
 
+    // Per-axle rotation & telemetry
+    const nominalAxleLoad = ((spec.dryMassKg / 600) * 340) / numAxles;
+    const sideAxles: SideViewAxleTelemetry[] = [];
+    for (let ai = 0; ai < numAxles; ai++) {
+      const a = spec.axles[ai];
+      const li = ai * 2;
+      const ri = ai * 2 + 1;
+      const axleSpeed = 0.5 * (r.wheelSpeeds[li] + r.wheelSpeeds[ri]);
+      const axleRadCm = (a.wheelRadiusCm ?? spec.wheelRadiusCm) + treadLevel * 3.0;
+      r.axleRots[ai] += (axleSpeed / (axleRadCm * 0.42)) * dt;
+
+      const wL = lastWheelsDebug[li];
+      const wR = lastWheelsDebug[ri];
+      const axleLoad = wL && wR ? wL.normalLoad + wR.normalLoad : nominalAxleLoad;
+      sideAxles.push({
+        id: a.id,
+        rx: a.rx,
+        sinkCm: 0.5 * (r.wheelSinksCm[li] + r.wheelSinksCm[ri]),
+        mudDepthCm: wL && wR ? 0.5 * (wL.mudDepthCm + wR.mudDepthCm) : 0,
+        bearingK: wL && wR ? 0.5 * (wL.bearingK + wR.bearingK) : 900,
+        loadRatio: axleLoad / Math.max(1, nominalAxleLoad),
+        wheelAngle: r.axleRots[ai],
+        radiusCm: axleRadCm,
+        spinning: Boolean(wL?.spinning || wR?.spinning),
+        locked: Boolean(wL?.locked || wR?.locked),
+        driven: a.driveShare > 0,
+        steerFactor: a.steerFactor,
+      });
+    }
+
     r.wheelSpeedF = 0.5 * (r.wheelSpeeds[0] + r.wheelSpeeds[1]);
-    r.wheelSpeedR = 0.5 * (r.wheelSpeeds[2] + r.wheelSpeeds[3]);
+    r.wheelSpeedR = 0.5 * (r.wheelSpeeds[numWheels - 2] + r.wheelSpeeds[numWheels - 1]);
+    r.frontWheelRot = r.axleRots[0] ?? 0;
+    r.rearWheelRot = r.axleRots[numAxles - 1] ?? 0;
     r.slip = peakSlip;
-    // Read-only HUD LEDs derived purely from emergent wheel telemetry
     r.wheelsLocked = lastWheelsDebug.some((w) => w.locked);
     r.wheelsSpinning = lastWheelsDebug.some((w) => w.spinning);
     r.speed = Math.hypot(r.vx, r.vy);
 
     // ICE Hydrocarbon Fuel consumption
-    const rpmFrac = Math.max(0.15, (r.rpm - 700) / 5500);
+    const rpmFrac = Math.max(0.15, (r.rpm - 700) / (r.redlineRpm - 700));
     let fuelBurnPerSec = 0;
     if (drivingThrottle && hasFuel) {
-      fuelBurnPerSec = (0.9 + rpmFrac * 2.1) * mass * avgPowerMult * (boosting ? 1.75 : 1.0);
+      fuelBurnPerSec =
+        (0.9 + rpmFrac * 2.1) * mass * avgPowerMult * spec.fuelBurnMult * (boosting ? 1.75 : 1.0);
       r.battery = Math.max(0, r.battery - fuelBurnPerSec * dt);
     } else if (hasFuel && !r.isCharging) {
-      fuelBurnPerSec = 0.06;
+      fuelBurnPerSec = 0.06 * spec.fuelBurnMult;
       r.battery = Math.max(0, r.battery - fuelBurnPerSec * dt);
     }
     if (r.winchActive && r.winchTarget && hasFuel) {
@@ -699,12 +1025,12 @@ export class VehicleController {
       r.battery = Math.max(0, r.battery - 2.0 * dt);
     }
     if (r.isCharging) {
-      r.battery = Math.min(r.maxBattery, r.battery + 36 * dt);
+      r.battery = Math.min(r.maxBattery, r.battery + 36 * spec.fuelTankMult * dt);
     }
 
-    // Boulder collisions
+    // Boulder collisions scaled to vehicle half-width
     let maxImpact = 0;
-    const roverRad = 13;
+    const roverRad = Math.max(12, spec.width * 0.72);
     for (const b of world.boulders) {
       const dx = r.x - b.x;
       const dy = r.y - b.y;
@@ -727,7 +1053,6 @@ export class VehicleController {
     }
 
     const skidding = r.slip > 0.38 || r.wheelsLocked || r.wheelsSpinning;
-
     const fwdX = Math.cos(r.angle);
     const fwdY = Math.sin(r.angle);
     const vLongFinal = r.vx * fwdX + r.vy * fwdY;
@@ -735,18 +1060,49 @@ export class VehicleController {
     const slipAngleDeg =
       r.speed > 12 ? (Math.atan2(vLatFinal, Math.abs(vLongFinal) + 1) * 180) / Math.PI : 0;
 
+    // Live physical side-view telemetry (front-most & rear-most + full N-axle array)
+    const slopeAlongFwd = slope.x * fwdX + slope.y * fwdY;
+    const firstAxle = sideAxles[0];
+    const lastAxle = sideAxles[numAxles - 1];
+    const frontSinkCm = firstAxle?.sinkCm ?? 0;
+    const rearSinkCm = lastAxle?.sinkCm ?? 0;
+    const frontMudDepthCm = firstAxle?.mudDepthCm ?? 0;
+    const rearMudDepthCm = lastAxle?.mudDepthCm ?? 0;
+    const slopePitchRad = Math.max(-0.42, Math.min(0.42, slopeAlongFwd * 3.8));
+    const sinkPitch = Math.atan2(rearSinkCm - frontSinkCm, span * 5.6);
+    const pitchRad = Math.max(-0.42, Math.min(0.42, slopePitchRad + sinkPitch));
+
     r.debug = {
       vLong: vLongFinal,
       vLat: vLatFinal,
       slipAngleDeg,
       fuelBurnPerSec,
       engineTorquePct: r.torquePct,
-      enginePowerPct: drivingThrottle && !isShiftingCut && hasFuel ? evalPowerCurve(r.rpm) : 0,
+      enginePowerPct:
+        drivingThrottle && !isShiftingCut && hasFuel
+          ? evalPowerCurve(r.rpm, spec.peakTorqueRpm, spec.redlineRpm)
+          : 0,
       engineBrakeForce: lastEngineBrake,
       lf,
       lr,
       cgLat,
       wheels: lastWheelsDebug,
+      sideView: {
+        chassisLength: spec.length,
+        clearanceCm,
+        wheelRadiusCm,
+        frontSinkCm,
+        rearSinkCm,
+        frontMudDepthCm,
+        rearMudDepthCm,
+        bellyPenetrationCm: lastBellyPen,
+        bellyUnloadPct: lastBellyUnloadPct,
+        slopePitchRad,
+        pitchRad,
+        frontWheelAngle: r.frontWheelRot,
+        rearWheelAngle: r.rearWheelRot,
+        axles: sideAxles,
+      },
     };
 
     return {

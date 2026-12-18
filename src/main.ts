@@ -2,17 +2,21 @@ import { SoundEngine } from './audio';
 import { Game } from './game';
 import { Renderer } from './renderer';
 import { Bunker, LevelId } from './types';
+import { VEHICLE_SPECS, VehicleId } from './vehicles';
 import { BunkerModalUI } from './ui/bunkerModal';
 import { CargoModalUI } from './ui/cargoModal';
 import { DebugOverlayUI } from './ui/debugOverlay';
 import { HudUI } from './ui/hud';
+import { SideViewUI } from './ui/sideView';
 
 const canvas = document.getElementById('game-canvas') as HTMLCanvasElement;
 const miniCanvas = document.getElementById('minimap-canvas') as HTMLCanvasElement;
 const helpModal = document.getElementById('help-modal')!;
 const levelSelect = document.getElementById('level-select') as HTMLSelectElement;
+const vehicleSelect = document.getElementById('vehicle-select') as HTMLSelectElement;
 
 const LEVEL_STORAGE_KEY = 'strandlink_level';
+const VEHICLE_STORAGE_KEY = 'strandlink_vehicle';
 
 function getSavedLevel(): LevelId {
   return localStorage.getItem(LEVEL_STORAGE_KEY) === 'proving'
@@ -20,11 +24,18 @@ function getSavedLevel(): LevelId {
     : 'frontier';
 }
 
+function getSavedVehicle(): VehicleId {
+  const raw = localStorage.getItem(VEHICLE_STORAGE_KEY) as VehicleId | null;
+  return raw && raw in VEHICLE_SPECS ? raw : 'r09_4x4';
+}
+
 const initialLevel = getSavedLevel();
+const initialVehicle = getSavedVehicle();
 levelSelect.value = initialLevel;
+vehicleSelect.value = initialVehicle;
 
 const sound = new SoundEngine();
-const game = new Game(sound, initialLevel);
+const game = new Game(sound, initialLevel, initialVehicle);
 const renderer = new Renderer(canvas, miniCanvas);
 renderer.resize();
 renderer.bakeMinimap(game);
@@ -32,6 +43,7 @@ renderer.bakeMinimap(game);
 const cargoModal = new CargoModalUI(game, sound);
 const bunkerModal = new BunkerModalUI(game);
 const debugOverlay = new DebugOverlayUI(game);
+const sideView = new SideViewUI(game);
 const hud = new HudUI(game, sound, () => openCargo());
 
 let nearBunker: Bunker | null = null;
@@ -111,6 +123,11 @@ window.addEventListener('keydown', (e) => {
 
   if (e.code === 'KeyB') {
     game.interactRoadSite();
+    return;
+  }
+
+  if (e.code === 'KeyL') {
+    game.toggleLowRange();
     return;
   }
 
@@ -202,10 +219,25 @@ document.getElementById('btn-recover')!.onclick = () => {
 };
 
 const btnAudio = document.getElementById('btn-audio')!;
+const iconSoundOn = btnAudio.querySelector('.icon-sound-on')!;
+const iconSoundOff = btnAudio.querySelector('.icon-sound-off')!;
 btnAudio.onclick = () => {
   sound.unlock();
   sound.setEnabled(!sound.enabled);
-  btnAudio.textContent = sound.enabled ? 'SFX: ON' : 'SFX: OFF';
+  iconSoundOn.classList.toggle('hidden', !sound.enabled);
+  iconSoundOff.classList.toggle('hidden', sound.enabled);
+  btnAudio.classList.toggle('muted', !sound.enabled);
+};
+
+vehicleSelect.onchange = () => {
+  sound.unlock();
+  const nextId = vehicleSelect.value as VehicleId;
+  if (nextId in VEHICLE_SPECS) {
+    localStorage.setItem(VEHICLE_STORAGE_KEY, nextId);
+    closeModals();
+    game.selectVehicle(nextId);
+  }
+  vehicleSelect.blur();
 };
 
 levelSelect.onchange = () => {
@@ -246,6 +278,7 @@ function loop(now: number) {
   game.update(dt);
   renderer.render(game, dt);
   hud.update();
+  sideView.render(dt);
   debugOverlay.update();
 
   requestAnimationFrame(loop);
