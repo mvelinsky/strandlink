@@ -507,6 +507,10 @@ export class Game {
     this.rover.slip = 0;
     this.rover.wheelSpeeds.fill(0);
     this.rover.wheelSinksCm.fill(0);
+    this.rover.prevWheelPos.fill(null);
+    this.rover.wheelMudCoat.fill(0);
+    this.rover.wheelWetCoat.fill(0);
+    this.rover.prevChassisPos = { x: this.rover.x, y: this.rover.y };
     this.rover.wheelSpeedF = 0;
     this.rover.wheelSpeedR = 0;
     this.rover.rpm = 900;

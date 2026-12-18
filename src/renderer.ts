@@ -55,9 +55,16 @@ export class Renderer {
     ctx.scale(game.cam.zoom, game.cam.zoom);
     ctx.translate(-game.cam.x, -game.cam.y);
 
-    // 1. Base topographic terrain & persistent desire paths
+    // 1. Base topographic terrain & real-time normal-mapped deformation relief heightfield
+    game.world.flushDeformation();
     ctx.drawImage(game.world.terrainCanvas, 0, 0);
-    ctx.drawImage(game.world.wearCanvas, 0, 0);
+    ctx.drawImage(
+      game.world.deform.canvas,
+      0,
+      0,
+      game.world.worldWidth,
+      game.world.worldHeight
+    );
 
     // 1b. Road Construction Sites & Floating Pontoon Bridges (drawn under rover)
     this.drawRoadSites(ctx, game);

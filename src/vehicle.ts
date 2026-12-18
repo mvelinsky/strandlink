@@ -22,8 +22,23 @@ export interface PhysicsWorld {
     groundSpeed: number,
     wheelSinkCm: number,
     dt: number,
-    hasGrader?: boolean
+    hasGrader?: boolean,
+    prevWx?: number,
+    prevWy?: number,
+    tireWidthPx?: number,
+    wheelRot?: number,
+    mudCoat?: number,
+    wetCoat?: number
   ): void;
+  carveBellyPatch?(
+    x0: number,
+    y0: number,
+    x1: number,
+    y1: number,
+    bellyHalfW: number,
+    bellyPenCm: number
+  ): void;
+  levelBladePatch?(x: number, y: number, angle: number, bladeHalfW: number): void;
 }
 
 export interface VehicleInput {
@@ -128,6 +143,11 @@ export interface VehicleState {
   wheelSpeeds: number[];
   // Arbitrary N independent physical wheel sinkage depths (cm)
   wheelSinksCm: number[];
+  // Per-wheel previous world coordinates & surface carry-out coats (mud / water)
+  prevWheelPos: (Vec2 | null)[];
+  wheelMudCoat: number[];
+  wheelWetCoat: number[];
+  prevChassisPos: Vec2 | null;
   // Per-axle visual wheel rotation angles (rad)
   axleRots: number[];
   // First/last axle convenience fields (kept in sync)
@@ -280,6 +300,10 @@ export class VehicleController {
       wheelsSpinning: false,
       wheelSpeeds: new Array<number>(numWheels).fill(0),
       wheelSinksCm: new Array<number>(numWheels).fill(0),
+      prevWheelPos: new Array<Vec2 | null>(numWheels).fill(null),
+      wheelMudCoat: new Array<number>(numWheels).fill(0),
+      wheelWetCoat: new Array<number>(numWheels).fill(0),
+      prevChassisPos: { x, y },
       axleRots: new Array<number>(numAxles).fill(0),
       frontWheelRot: 0,
       rearWheelRot: 0,
@@ -403,6 +427,15 @@ export class VehicleController {
     }
     if (r.wheelSinksCm.length !== numWheels) {
       r.wheelSinksCm = new Array<number>(numWheels).fill(0);
+    }
+    if (!r.prevWheelPos || r.prevWheelPos.length !== numWheels) {
+      r.prevWheelPos = new Array<Vec2 | null>(numWheels).fill(null);
+    }
+    if (!r.wheelMudCoat || r.wheelMudCoat.length !== numWheels) {
+      r.wheelMudCoat = new Array<number>(numWheels).fill(0);
+    }
+    if (!r.wheelWetCoat || r.wheelWetCoat.length !== numWheels) {
+      r.wheelWetCoat = new Array<number>(numWheels).fill(0);
     }
     if (r.axleRots.length !== numAxles) {
       r.axleRots = new Array<number>(numAxles).fill(0);
@@ -866,6 +899,25 @@ export class VehicleController {
         if (step === subSteps - 1) {
           const patchSpd = Math.hypot(vPatchLong, vPatchLat);
           const slipSpeed = Math.hypot(slipVelLong, vWheelLat);
+
+          // Update transient mud & water carry-out coats per wheel!
+          const prevW = r.prevWheelPos[w.idx];
+          const movedDist = prevW ? Math.hypot(wx - prevW.x, wy - prevW.y) : 0;
+          const safePrevWx = prevW && movedDist < 42 ? prevW.x : wx;
+          const safePrevWy = prevW && movedDist < 42 ? prevW.y : wy;
+
+          if (soil.terrain === 'water') {
+            r.wheelWetCoat[w.idx] = 1.0;
+            r.wheelMudCoat[w.idx] = Math.max(0, r.wheelMudCoat[w.idx] - dt * 1.8);
+          } else {
+            r.wheelWetCoat[w.idx] = Math.max(0, r.wheelWetCoat[w.idx] - movedDist / 95);
+            if (soil.terrain === 'mud' || (soil.bearingK < 95 && curSink > 8)) {
+              r.wheelMudCoat[w.idx] = Math.min(1.0, r.wheelMudCoat[w.idx] + dt * 1.6 + (curSink / 35) * 0.2);
+            } else {
+              r.wheelMudCoat[w.idx] = Math.max(0, r.wheelMudCoat[w.idx] - movedDist / 115);
+            }
+          }
+
           world.interactWheelPatch(
             wx,
             wy,
@@ -875,8 +927,15 @@ export class VehicleController {
             patchSpd,
             curSink,
             dt,
-            hasGrader
+            hasGrader,
+            safePrevWx,
+            safePrevWy,
+            w.widthFactor * 4.2,
+            r.axleRots[w.axleIdx] ?? 0,
+            r.wheelMudCoat[w.idx],
+            r.wheelWetCoat[w.idx]
           );
+          r.prevWheelPos[w.idx] = { x: wx, y: wy };
 
           const fxWorld = fxChassis * fwdX + fyChassis * rightX;
           const fyWorld = fxChassis * fwdY + fyChassis * rightY;
@@ -907,7 +966,22 @@ export class VehicleController {
         }
       }
 
-      if (step === subSteps - 1) lastWheelsDebug = stepWheelsDebug;
+      if (step === subSteps - 1) {
+        lastWheelsDebug = stepWheelsDebug;
+
+        // Carve belly-drag center scrape & grader/roller blade leveling into fine deformation field!
+        const prevC = r.prevChassisPos;
+        const cDist = prevC ? Math.hypot(r.x - prevC.x, r.y - prevC.y) : 0;
+        if (bellyPenCm > 0.4 && prevC && cDist > 0.1 && cDist < 42) {
+          world.carveBellyPatch?.(prevC.x, prevC.y, r.x, r.y, spec.width * 0.44, bellyPenCm);
+        }
+        if (hasGrader && cDist > 0.2 && cDist < 42) {
+          const noseX = r.x + fwdX * (spec.length * 0.5 + 5);
+          const noseY = r.y + fwdY * (spec.length * 0.5 + 5);
+          world.levelBladePatch?.(noseX, noseY, r.angle, spec.width * 0.68);
+        }
+        r.prevChassisPos = { x: r.x, y: r.y };
+      }
       avgPowerMult = stepPowerMult;
 
       // Physical Chassis Belly-Drag / Suction Resistance when high-centered

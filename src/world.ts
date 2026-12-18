@@ -1,3 +1,4 @@
+import { DeformationField } from './deformation';
 import { Boulder, Bunker, LevelId, PontoonBridge, RoadSite, SalvageCrate, SoilSample, Structure, TerrainType, Vec2 } from './types';
 
 export const TILE_SIZE = 24;
@@ -91,8 +92,7 @@ export class World {
   readonly worldHeight = WORLD_H;
   levelId: LevelId;
   terrainCanvas: HTMLCanvasElement;
-  wearCanvas: HTMLCanvasElement;
-  wearCtx: CanvasRenderingContext2D;
+  readonly deform: DeformationField;
 
   constructor(levelId: LevelId = 'frontier', seed = 4209) {
     this.levelId = levelId;
@@ -111,10 +111,7 @@ export class World {
     this.terrainCanvas.width = WORLD_W;
     this.terrainCanvas.height = WORLD_H;
 
-    this.wearCanvas = document.createElement('canvas');
-    this.wearCanvas.width = WORLD_W;
-    this.wearCanvas.height = WORLD_H;
-    this.wearCtx = this.wearCanvas.getContext('2d')!;
+    this.deform = new DeformationField(WORLD_W, WORLD_H);
 
     if (levelId === 'proving') {
       this.generateProvingGround();
@@ -123,6 +120,18 @@ export class World {
     }
     this.initContinuousSoilFields();
     this.renderTerrainCache();
+  }
+
+  get wearCanvas(): HTMLCanvasElement {
+    return this.deform.canvas;
+  }
+
+  flushDeformation() {
+    this.deform.flush({
+      getTerrainAt: (x, y) => this.getTerrainAt(x, y),
+      getMoistureAt: (x, y) => this.sampleBilinear(this.moisture, x, y),
+      getMaxMudDepthCmAt: (x, y) => this.sampleBilinear(this.mudDepthCm, x, y),
+    });
   }
 
   private idx(col: number, row: number): number {
@@ -701,10 +710,10 @@ export class World {
   }
 
   getRutDepthCm(x: number, y: number): number {
-    return this.sampleBilinear(this.rutDepthCm, x, y);
+    return this.deform.getRutDepthCm(x, y);
   }
 
-  /** Continuous bilinear soil sample at exact world coordinate (x, y) */
+  /** Continuous bilinear soil sample at exact world coordinate (x, y) — reads directly from fine deformation heightfield! */
   sampleSoilAt(x: number, y: number): SoilSample {
     const { col, row } = this.getTileCoords(x, y);
     const i = this.idx(col, row);
@@ -720,7 +729,10 @@ export class World {
         wear: 0,
       };
     }
-    const gravelFill = this.sampleBilinear(this.gravelFill, x, y);
+    const gravelFill = Math.max(
+      this.sampleBilinear(this.gravelFill, x, y),
+      this.deform.getGravelFill(x, y)
+    );
     const rawDepth = this.sampleBilinear(this.mudDepthCm, x, y);
     const rawK = this.sampleBilinear(this.bearingK, x, y);
     // Organic gravel fill shrinks effective soft mud depth & boosts soil bearing strength!
@@ -731,14 +743,14 @@ export class World {
       terrain: t,
       mudDepthCm,
       bearingK,
-      rutDepthCm: Math.min(mudDepthCm, this.sampleBilinear(this.rutDepthCm, x, y)),
+      rutDepthCm: Math.min(mudDepthCm, this.deform.getRutDepthCm(x, y)),
       gravelFill,
       moisture: this.sampleBilinear(this.moisture, x, y),
       wear: this.sampleBilinear(this.wear, x, y),
     };
   }
 
-  /** Dump a Gravel Aggregate bag directly onto mud/ruts anywhere to stabilize & fill ruts! */
+  /** Dump a Gravel Aggregate bag directly onto mud/ruts anywhere to physically fill ruts & raise a sunlit mound! */
   dumpOrganicGravel(x: number, y: number, radiusPx = 56) {
     const { col: c0, row: r0 } = this.getTileCoords(x, y);
     const tileRad = Math.ceil(radiusPx / TILE_SIZE);
@@ -759,28 +771,8 @@ export class World {
       }
     }
 
-    // Visually paint organic crushed gravel bed over the mud/ruts on wearCanvas
-    const ctx = this.wearCtx;
-    ctx.save();
-    const grad = ctx.createRadialGradient(x, y, 6, x, y, radiusPx);
-    grad.addColorStop(0, 'rgba(154, 160, 166, 0.88)');
-    grad.addColorStop(0.65, 'rgba(136, 142, 148, 0.65)');
-    grad.addColorStop(1, 'rgba(120, 126, 132, 0)');
-    ctx.fillStyle = grad;
-    ctx.beginPath();
-    ctx.arc(x, y, radiusPx, 0, Math.PI * 2);
-    ctx.fill();
-
-    // Scattered aggregate stone speckles
-    for (let k = 0; k < 42; k++) {
-      const a = k * 2.39996;
-      const rr = Math.sqrt(k / 42) * (radiusPx * 0.85);
-      const sx = x + Math.cos(a) * rr;
-      const sy = y + Math.sin(a) * rr;
-      ctx.fillStyle = k % 2 === 0 ? 'rgba(205, 212, 218, 0.55)' : 'rgba(82, 88, 94, 0.55)';
-      ctx.fillRect(sx - 1.5, sy - 1.5, 3, 2.5);
-    }
-    ctx.restore();
+    // Physically sculpt & raise a relief-shaded gravel mound into the fine heightfield!
+    this.deform.dumpGravelMound(x, y, radiusPx);
   }
 
   getRiverFlowAt(x: number, y: number): { vx: number; vy: number } {
@@ -832,10 +824,10 @@ export class World {
   }
 
   /**
-   * Emergent per-wheel tire-terrain interaction at exact contact patch (wx, wy):
-   * - Tire mark darkness/width scales continuously from slip magnitude, sinkage depth & normal load.
-   * - Wheel sinkage & slip excavation physically carve rutDepthCm (in cm) into deformable soil!
-   * - Smooth low-slip rolling compacts dirt/sand (+wear) and slightly levels shallow ruts.
+   * Emergent per-wheel tire-terrain interaction at exact contact patch (prevWx,prevWy)->(wx,wy):
+   * - Carves continuous oriented 3D wheel ruts + displaced berms directly into the fine heightfield.
+   * - Prints continuous rubber skids & mud/water carry-out across rigid terrain seams.
+   * - Smooth low-slip rolling compacts dirt/sand (+wear) into organic beaten desire paths.
    */
   interactWheelPatch(
     wx: number,
@@ -846,7 +838,13 @@ export class World {
     groundSpeed: number,
     wheelSinkCm: number,
     dt: number,
-    hasGrader = false
+    hasGrader = false,
+    prevWx = wx,
+    prevWy = wy,
+    tireWidthPx = 4.2,
+    wheelRot = 0,
+    mudCoat = 0,
+    wetCoat = 0
   ) {
     const { col, row } = this.getTileCoords(wx, wy);
     const i = this.idx(col, row);
@@ -858,69 +856,55 @@ export class World {
     const motion = Math.max(groundSpeed, slipSpeed);
     if (motion < 5) return;
 
-    const ctx = this.wearCtx;
-
-    // Hard surfaces: rubber marks emerge purely from shear scrub & normal load!
-    if (t === 'road' || t === 'bridge' || t === 'rock') {
-      if (scrub < 0.05 || slipSpeed < 14) return;
-      const alpha = Math.min(0.34, scrub * loadF * 0.24);
-      const rad = 1.6 + scrub * 1.1;
-      ctx.fillStyle = `rgba(10, 12, 16, ${alpha.toFixed(3)})`;
-      ctx.beginPath();
-      ctx.arc(wx, wy, rad, 0, Math.PI * 2);
-      ctx.fill();
-      return;
-    }
-
-    if (t === 'gravel') {
-      if (scrub < 0.12) return;
-      const alpha = Math.min(0.18, scrub * loadF * 0.12);
-      ctx.fillStyle = `rgba(70, 74, 78, ${alpha.toFixed(3)})`;
-      ctx.beginPath();
-      ctx.arc(wx, wy, 2.0, 0, Math.PI * 2);
-      ctx.fill();
-      return;
-    }
-
     const maxDepth = Math.max(0, this.mudDepthCm[i] * (1 - this.gravelFill[i] * 0.78));
+
+    // Carve directly into the fine 2px deformation heightfield (zero dotted beads!)
+    this.deform.carveWheelSegment(
+      prevWx,
+      prevWy,
+      wx,
+      wy,
+      tireWidthPx,
+      t,
+      maxDepth,
+      wheelSinkCm,
+      slipMag,
+      slipSpeed,
+      normalLoad,
+      wheelRot,
+      mudCoat,
+      wetCoat,
+      dt
+    );
+
+    if (t === 'road' || t === 'bridge' || t === 'rock' || t === 'gravel') return;
+
     const workRate = dt * loadF * Math.min(2.2, motion / 65);
-
-    // Physically excavate rutDepthCm from wheel sinkage & spinning excavation!
-    if (maxDepth > 2) {
-      const excavateCm = Math.max(0, slipSpeed - 12) * 0.26 * dt * (1 - this.rutDepthCm[i] / Math.max(1, maxDepth));
-      const imprintTarget = Math.min(maxDepth, wheelSinkCm * 0.85);
-      if (this.rutDepthCm[i] < imprintTarget) {
-        this.rutDepthCm[i] += (imprintTarget - this.rutDepthCm[i]) * Math.min(1, dt * 1.8);
-      }
-      this.rutDepthCm[i] = Math.min(maxDepth, this.rutDepthCm[i] + excavateCm);
-    }
-
-    // Smooth low-slip rolling compacts dirt/sand & gently smooths shallow ruts (2.2x with Grader!)
+    // Keep coarse tile wear updated for desire-path grip boost
     if (t !== 'mud' && scrub < 0.24) {
       const compMult = hasGrader ? 2.2 : 1.0;
-      const prevWear = this.wear[i];
       this.wear[i] = Math.min(1, this.wear[i] + workRate * 0.055 * compMult);
-      this.rutDepthCm[i] = Math.max(0, this.rutDepthCm[i] - workRate * 0.8 * compMult);
-
-      if (this.wear[i] > 0.65 && prevWear <= 0.65 && t === 'dirt') {
-        ctx.fillStyle = 'rgba(84, 76, 62, 0.22)';
-        ctx.fillRect(col * TILE_SIZE, row * TILE_SIZE, TILE_SIZE, TILE_SIZE);
-      }
     }
+  }
 
-    // Visual wheel rut darkness & width scale continuously with real sinkage depth (cm) & scrub!
-    const depthFrac = Math.min(1, wheelSinkCm / 35);
-    const alpha = Math.min(0.38, 0.05 + depthFrac * 0.22 + scrub * 0.14);
-    const rad = 1.7 + depthFrac * 1.8 + scrub * 0.7;
-    ctx.fillStyle =
-      t === 'mud'
-        ? `rgba(16, 11, 7, ${alpha.toFixed(3)})`
-        : t === 'sand'
-        ? `rgba(52, 42, 28, ${alpha.toFixed(3)})`
-        : `rgba(26, 22, 17, ${alpha.toFixed(3)})`;
-    ctx.beginPath();
-    ctx.arc(wx, wy, rad, 0, Math.PI * 2);
-    ctx.fill();
+  /** Carve wide smoothed skidplate scrape down center ridge when chassis belly-drags */
+  carveBellyPatch(
+    x0: number,
+    y0: number,
+    x1: number,
+    y1: number,
+    bellyHalfW: number,
+    bellyPenCm: number
+  ) {
+    const t = this.getTerrainAt(x1, y1);
+    this.deform.carveBellySegment(x0, y0, x1, y1, bellyHalfW, bellyPenCm, t);
+  }
+
+  /** Front Grader blade / Roller physically levels ruts & raised berms in the heightfield */
+  levelBladePatch(x: number, y: number, angle: number, bladeHalfW: number) {
+    const t = this.getTerrainAt(x, y);
+    if (t === 'road' || t === 'bridge' || t === 'rock' || t === 'water') return;
+    this.deform.levelBladePatch(x, y, angle, bladeHalfW, 0.24);
   }
 
   /** Lightweight track helper for Auto-Mules */
