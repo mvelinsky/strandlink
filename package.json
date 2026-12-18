@@ -10,7 +10,7 @@
     "test:physics": "node scripts/test-physics.ts"
   },
   "devDependencies": {
-    "typescript": "^5.9.3",
-    "vite": "^8.0.0"
+    "typescript": "^7.1.2",
+    "vite": "^8.4.4"
   }
 }
