@@ -11,7 +11,7 @@ import { VEHICLE_SPECS } from '../src/vehicles.ts';
 class MockWorld implements PhysicsWorld {
   readonly worldWidth = 50000;
   readonly worldHeight = 50000;
-  readonly boulders = [];
+  readonly boulders: { x: number; y: number; radius: number }[] = [];
 
   terrainFn: (x: number, y: number) => TerrainType;
   slopeFn: (x: number, y: number) => Vec2;
@@ -44,7 +44,7 @@ class MockWorld implements PhysicsWorld {
   getSlopeGradient(x: number, y: number): Vec2 { return this.slopeFn(x, y); }
   getRiverFlowAt(x: number, y: number) { return this.flowFn(x, y); }
   getSignalStrength(): number { return 1; }
-  isInChargeZone(): boolean { return false; }
+  isInRefuelZone(): boolean { return false; }
 
   sampleSoilAt(x: number, y: number): SoilSample {
     const t = this.getTerrainAt(x, y);
@@ -118,9 +118,12 @@ function makeCargo(opts: Partial<CargoPhysics> = {}): CargoPhysics {
     massRatio: opts.massRatio ?? totalMassKg / roverDryKg,
     cgLong: opts.cgLong ?? 0,
     cgLat: opts.cgLat ?? 0,
+    cgZ: opts.cgZ ?? 0,
     frontWeightPct: opts.frontWeightPct ?? 50,
     leftWeightPct: opts.leftWeightPct ?? 50,
     inertiaFactor: opts.inertiaFactor ?? 1.0,
+    strappedCount: opts.strappedCount ?? 0,
+    unstrappedTopCount: opts.unstrappedTopCount ?? 0,
   };
 }
 
@@ -145,7 +148,7 @@ function sim(
   const steps = Math.round(seconds / DT);
   for (let i = 0; i < steps; i++) {
     const t = i * DT;
-    ctrl.step(r, inputFn(t, r), DT, world, cargo, 0, 0, 0, 0, false);
+    ctrl.step(r, inputFn(t, r), DT, world, cargo, false);
     if (onStep) onStep(t, r);
   }
 }
@@ -306,7 +309,7 @@ console.log('\n[4] Loose Sand: Full-Throttle Understeer vs. Lift-Off Turn-In');
       ctrl,
       r,
       world,
-      1.2,
+      0.65,
       () => ({ ...IDLE_INPUT, pressingUp: fullThrottle, boosting: fullThrottle, steer: 1 }),
       makeCargo(),
       (_t, s) => {
@@ -378,7 +381,7 @@ console.log('\n[7] Cargo Mass, Hillclimb Torque & Lateral CG Imbalance');
   sim(heavyCtrl, heavyR, hillWorld, 4.0, () => ({ ...IDLE_INPUT, pressingUp: true }), makeCargo({ totalCargoKg: 600 }));
 
   expect(emptyR.x > heavyR.x + 25, 'Heavy 600kg cargo climbs slower than empty rover', `emptyDist=${(emptyR.x - 500).toFixed(1)} vs heavyDist=${(heavyR.x - 500).toFixed(1)}`);
-  expect(heavyR.battery < emptyR.battery, 'Heavy cargo burns more diesel fuel climbing', `heavyFuel=${heavyR.battery.toFixed(1)}L vs emptyFuel=${emptyR.battery.toFixed(1)}L`);
+  expect(heavyR.fuel < emptyR.fuel, 'Heavy cargo burns more diesel fuel climbing', `heavyFuel=${heavyR.fuel.toFixed(1)}L vs emptyFuel=${emptyR.fuel.toFixed(1)}L`);
 
   // Lateral CG imbalance test (Left-heavy vs Centered on sand)
   const sandWorld = new MockWorld('sand');
@@ -398,12 +401,12 @@ console.log('\n[8] ICE Fuel Burn & Engine Compression Braking');
   const ctrl = new VehicleController();
   const r = ctrl.createInitialState(200, 2000, 0);
   sim(ctrl, r, world, 3.0, () => IDLE_INPUT);
-  const idleBurn = 100 - r.battery;
+  const idleBurn = 100 - r.fuel;
 
   const ctrl2 = new VehicleController();
   const r2 = ctrl2.createInitialState(200, 2000, 0);
   sim(ctrl2, r2, world, 3.0, () => ({ ...IDLE_INPUT, pressingUp: true, boosting: true }));
-  const wotBurn = 100 - r2.battery;
+  const wotBurn = 100 - r2.fuel;
 
   // Lift off throttle at speed -> engine braking should engage!
   let sawEngineBrake = false;
@@ -596,6 +599,117 @@ console.log('\n[13] Universal N-Wheel Solver (RWD, FWD, 6x6 AWD, 10x10 AWS)');
     tenAvgSink < fourAvgSink - 3,
     '10x10 spreads 500kg load across 10 wide tires -> floats MUCH higher in 48cm bog than 4x4',
     `10x10=${tenAvgSink.toFixed(1)}cm vs 4x4=${fourAvgSink.toFixed(1)}cm`
+  );
+
+  // 5) 3D Cargo CG-Z height increases lateral weight transfer in high-speed turns
+  const lowCgCtrl = new VehicleController();
+  const lowCg = lowCgCtrl.createInitialState(500, 2000, 0);
+  sim(lowCgCtrl, lowCg, roadWorld, 3.0, () => ({ ...IDLE_INPUT, pressingUp: true }), makeCargo({ totalCargoKg: 400, cgZ: 0.1 }));
+  sim(lowCgCtrl, lowCg, roadWorld, 0.4, () => ({ ...IDLE_INPUT, pressingUp: true, steer: 1 }), makeCargo({ totalCargoKg: 400, cgZ: 0.1 }));
+  const lowCgLatDiff = Math.abs(lowCg.debug.wheels[1].normalLoad - lowCg.debug.wheels[0].normalLoad);
+
+  const highCgCtrl = new VehicleController();
+  const highCg = highCgCtrl.createInitialState(500, 2000, 0);
+  sim(highCgCtrl, highCg, roadWorld, 3.0, () => ({ ...IDLE_INPUT, pressingUp: true }), makeCargo({ totalCargoKg: 400, cgZ: 1.2 }));
+  sim(highCgCtrl, highCg, roadWorld, 0.4, () => ({ ...IDLE_INPUT, pressingUp: true, steer: 1 }), makeCargo({ totalCargoKg: 400, cgZ: 1.2 }));
+  const highCgLatDiff = Math.abs(highCg.debug.wheels[1].normalLoad - highCg.debug.wheels[0].normalLoad);
+
+  expect(
+    highCgLatDiff > lowCgLatDiff * 1.4,
+    'High 3D stacked cargo (cgZ=1.2) amplifies lateral weight transfer in turns vs low cargo',
+    `highDiff=${highCgLatDiff.toFixed(1)} vs lowDiff=${lowCgLatDiff.toFixed(1)}`
+  );
+
+  // 6) Rigid-body longitudinal weight transfer scales with real acceleration & cargo mass/height (no fake throttle squat in mud!)
+  const emptyBrakeCtrl = new VehicleController();
+  const emptyBrake = emptyBrakeCtrl.createInitialState(500, 2000, 0);
+  sim(emptyBrakeCtrl, emptyBrake, roadWorld, 2.5, () => ({ ...IDLE_INPUT, pressingUp: true }));
+  sim(emptyBrakeCtrl, emptyBrake, roadWorld, 0.25, () => ({ ...IDLE_INPUT, pressingDown: true }));
+  const emptyBrakeTransfer =
+    (emptyBrake.debug.wheels[0].normalLoad + emptyBrake.debug.wheels[1].normalLoad) -
+    (emptyBrake.debug.wheels[2].normalLoad + emptyBrake.debug.wheels[3].normalLoad);
+
+  const heavyBrakeCtrl = new VehicleController();
+  const heavyBrake = heavyBrakeCtrl.createInitialState(500, 2000, 0);
+  const heavyLoad = makeCargo({ totalCargoKg: 550, cgZ: 1.0 });
+  sim(heavyBrakeCtrl, heavyBrake, roadWorld, 2.5, () => ({ ...IDLE_INPUT, pressingUp: true }), heavyLoad);
+  sim(heavyBrakeCtrl, heavyBrake, roadWorld, 0.25, () => ({ ...IDLE_INPUT, pressingDown: true }), heavyLoad);
+  const heavyBrakeTransfer =
+    (heavyBrake.debug.wheels[0].normalLoad + heavyBrake.debug.wheels[1].normalLoad) -
+    (heavyBrake.debug.wheels[2].normalLoad + heavyBrake.debug.wheels[3].normalLoad);
+
+  const mudSpinCtrl = new VehicleController();
+  const mudSpin = mudSpinCtrl.createInitialState(500, 2000, 0);
+  sim(mudSpinCtrl, mudSpin, mudWorld, 0.6, () => ({ ...IDLE_INPUT, pressingUp: true }));
+  const mudFakeTransfer = Math.abs(
+    (mudSpin.debug.wheels[2].normalLoad + mudSpin.debug.wheels[3].normalLoad) -
+      (mudSpin.debug.wheels[0].normalLoad + mudSpin.debug.wheels[1].normalLoad)
+  );
+
+  expect(
+    heavyBrakeTransfer > emptyBrakeTransfer * 1.45,
+    'Heavy 3D cargo produces larger rigid-body braking weight transfer than empty rover',
+    `heavyΔW=${heavyBrakeTransfer.toFixed(1)} vs emptyΔW=${emptyBrakeTransfer.toFixed(1)}`
+  );
+  expect(
+    mudFakeTransfer < 22,
+    'Spinning tires in deep mud produce minimal weight transfer (no fake throttle squat!)',
+    `mudΔW=${mudFakeTransfer.toFixed(1)}`
+  );
+
+  // 7) Per-wheel local belly unloading: front axle on asphalt keeps full normal load while rear axle is sunk in 48cm bog
+  const splitWorld = new MockWorld((x) => (x >= 2000 ? 'road' : 'mud'), { x: 0, y: 0 }, { vx: 0, vy: 0 }, 48);
+  const splitCtrl = new VehicleController();
+  const splitR = splitCtrl.createInitialState(2000, 2000, 0);
+  // Pre-sink rear wheels deep into mud (x < 2000) while front wheels sit on asphalt (x > 2000)
+  splitR.wheelSinksCm[2] = 44;
+  splitR.wheelSinksCm[3] = 44;
+  sim(splitCtrl, splitR, splitWorld, 0.2, () => IDLE_INPUT);
+  const frontLoad = splitR.debug.wheels[0].normalLoad + splitR.debug.wheels[1].normalLoad;
+  const rearLoad = splitR.debug.wheels[2].normalLoad + splitR.debug.wheels[3].normalLoad;
+  expect(
+    frontLoad > rearLoad * 1.4 && splitR.wheelSinksCm[0] < 1,
+    'Front axle on asphalt keeps full normal load even while rear axle is belly-sunk in bog',
+    `frontLoad=${frontLoad.toFixed(0)} rearLoad=${rearLoad.toFixed(0)} frontSink=${splitR.wheelSinksCm[0].toFixed(1)}cm`
+  );
+
+  // 8) OBB boulder collision: Goliath 10x10 (length=56) collides with boulder at its nose (rx=+26)
+  const boulderWorld = new MockWorld('road');
+  boulderWorld.boulders.push({ x: 534, y: 2000, radius: 8 });
+  const goliathCtrl = new VehicleController();
+  const goliathR = goliathCtrl.createInitialState(500, 2000, 0, VEHICLE_SPECS.goliath_10x10);
+  goliathR.vx = 120;
+  const boulderRes = goliathCtrl.step(goliathR, { ...IDLE_INPUT, pressingUp: true }, 0.016, boulderWorld, makeCargo(), false);
+  expect(
+    boulderRes.boulderImpact > 40 && goliathR.x < 500,
+    'Goliath 10x10 OBB nose collides cleanly with boulder at rx=+26',
+    `impact=${boulderRes.boulderImpact.toFixed(1)} x=${goliathR.x.toFixed(2)}`
+  );
+
+  // 9) Apex RS-4 Rally (4x4 RALLY): tall final drive + low aero drag reaches ~200 km/h on asphalt
+  const rallyCtrl = new VehicleController();
+  const rallyR = rallyCtrl.createInitialState(500, 2000, 0, VEHICLE_SPECS.rally_4x4);
+  sim(rallyCtrl, rallyR, roadWorld, 12.0, () => ({ ...IDLE_INPUT, pressingUp: true }));
+  const rallyKmh = rallyR.speed * 0.36;
+  expect(
+    rallyKmh >= 195 && rallyR.gear === 5 && !rallyR.wheelsSpinning,
+    'Apex RS-4 Rally reaches ~200 km/h on asphalt in 5th gear without cruise wheelspin',
+    `topSpeed=${rallyKmh.toFixed(1)}km/h (${rallyR.speed.toFixed(1)}px/s) gear=${rallyR.gear} rpm=${Math.round(rallyR.rpm)}`
+  );
+
+  // 10) Reversing at full throttle in deep mud triggers wheelspin telemetry (for mud clump spray & audio)
+  const revMudCtrl = new VehicleController();
+  const revMudR = revMudCtrl.createInitialState(500, 2000, 0);
+  let revMudSpinFrames = 0;
+  let sawNegSlip = false;
+  sim(revMudCtrl, revMudR, mudWorld, 1.5, () => ({ ...IDLE_INPUT, pressingDown: true }), makeCargo(), (_t, s) => {
+    if (s.wheelsSpinning) revMudSpinFrames++;
+    if (s.debug.wheels.some((w) => w.spinning && w.slipVel < -18)) sawNegSlip = true;
+  });
+  expect(
+    revMudSpinFrames > 10 && sawNegSlip,
+    'Reversing under throttle in deep mud triggers negative-slip wheelspin telemetry',
+    `revSpinFrames=${revMudSpinFrames} sawNegSlip=${sawNegSlip}`
   );
 }
 

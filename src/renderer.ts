@@ -73,8 +73,9 @@ export class Renderer {
     // 2. Signal Network Coverage & Strand Links
     this.drawSignalNetwork(ctx, game);
 
-    // 3. Salvage Crates
+    // 3. Salvage & Dropped Cargo Crates
     this.drawSalvage(ctx, game);
+    this.drawDroppedCargo(ctx, game);
 
     // 4. Deployed Structures (Relays, Chargers, Anchors)
     this.drawStructures(ctx, game);
@@ -726,6 +727,40 @@ export class Renderer {
     }
   }
 
+  private drawDroppedCargo(ctx: CanvasRenderingContext2D, game: Game) {
+    for (const d of game.droppedCargo) {
+      ctx.save();
+      ctx.translate(d.x, d.y);
+
+      const w = 6 + d.item.gridW * 3;
+      const h = 5 + d.item.gridH * 3;
+
+      // Ground contact shadow (shrinks slightly as crate bounces in the air!)
+      ctx.fillStyle = 'rgba(0, 0, 0, 0.38)';
+      ctx.beginPath();
+      ctx.ellipse(2, 2.5, w * 0.55, h * 0.55, d.angle, 0, Math.PI * 2);
+      ctx.fill();
+
+      if (d.zHeight <= 0.5) {
+        ctx.strokeStyle = 'rgba(255, 90, 95, 0.65)';
+        ctx.lineWidth = 1.4;
+        ctx.beginPath();
+        ctx.arc(0, 0, 13 + Math.sin(this.t * 7) * 2.5, 0, Math.PI * 2);
+        ctx.stroke();
+      }
+
+      // Elevated crate tumbling through air
+      ctx.translate(-d.zHeight * 0.25, -d.zHeight * 0.65);
+      ctx.rotate(d.angle);
+      ctx.fillStyle = d.item.color;
+      ctx.strokeStyle = '#10161d';
+      ctx.lineWidth = 1.4;
+      ctx.fillRect(-w * 0.5, -h * 0.5, w, h);
+      ctx.strokeRect(-w * 0.5, -h * 0.5, w, h);
+      ctx.restore();
+    }
+  }
+
   private drawAutoMules(ctx: CanvasRenderingContext2D, game: Game) {
     for (const m of game.autoMules) {
       ctx.save();
@@ -846,7 +881,7 @@ export class Renderer {
     ctx.fillStyle = r.signal > 0.25 ? spec.accentColor : '#ff5a5f';
     ctx.fillRect(cabX + cabLen - 3, -cabW * 0.42, 2.5, cabW * 0.84);
 
-    // Rear Cargo Bed — render actual arranged cargo crates at exact deck coordinates!
+    // Rear 3D Cargo Bed — render Z-sorted crates with elevation shadow & strap bands!
     const bedX = -halfL + 2.5;
     const bedY = -halfW + 2.2;
     const bedLen = Math.max(10, cabX - bedX - 2.2);
@@ -856,17 +891,44 @@ export class Renderer {
 
     const cols = game.deckCols;
     const rows = game.deckRows;
-    for (const item of game.deckItems) {
-      if (item.deckX < 0 || item.deckY < 0) continue;
-      const rx = bedX + bedLen * (1 - (item.deckY + item.gridH) / rows) + 0.6;
+    const sortedDeck = [...game.deckItems]
+      .filter((it) => it.deckX >= 0 && it.deckY >= 0)
+      .sort((a, b) => a.deckZ - b.deckZ);
+
+    for (const item of sortedDeck) {
+      const zLift = item.deckZ * 1.3;
+      const sx = item.slideX ?? 0;
+      const sy = item.slideY ?? 0;
+      const rx = bedX + bedLen * (1 - (item.deckY + item.gridH + sy) / rows) + 0.6 - zLift * 0.4;
       const rw = Math.max(2, (bedLen * item.gridH) / rows - 1.2);
-      const ry = bedY + (bedWid * item.deckX) / cols + 0.6;
+      const ry = bedY + (bedWid * (item.deckX + sx)) / cols + 0.6 - zLift * 0.4;
       const rh = Math.max(2, (bedWid * item.gridW) / cols - 1.2);
+
+      if (item.deckZ > 0) {
+        ctx.fillStyle = 'rgba(0, 0, 0, 0.35)';
+        ctx.fillRect(rx + 1.4, ry + 1.4, rw, rh);
+      }
+
       ctx.fillStyle = item.color;
       ctx.fillRect(rx, ry, rw, rh);
-      ctx.strokeStyle = 'rgba(0, 0, 0, 0.5)';
-      ctx.lineWidth = 0.6;
+      ctx.strokeStyle = item.deckZ > 0 && !item.strapped ? '#ff5a5f' : 'rgba(0, 0, 0, 0.55)';
+      ctx.lineWidth = item.deckZ > 0 && !item.strapped ? 0.9 : 0.6;
       ctx.strokeRect(rx, ry, rw, rh);
+
+      if (item.strapped) {
+        const t = Math.max(0, Math.min(1.2, item.strapStress ?? 0));
+        ctx.strokeStyle =
+          t > 0.72
+            ? 'rgba(255, 59, 63, 0.95)'
+            : t > 0.36
+            ? 'rgba(255, 140, 36, 0.92)'
+            : 'rgba(245, 166, 35, 0.85)';
+        ctx.lineWidth = t > 0.65 ? 1.05 : 0.7;
+        ctx.beginPath();
+        ctx.moveTo(rx, ry + rh * 0.5);
+        ctx.lineTo(rx + rw, ry + rh * 0.5);
+        ctx.stroke();
+      }
     }
 
     // Front Mounted Equipment (anchored cleanly to actual vehicle nose!)
@@ -936,7 +998,7 @@ export class Renderer {
     }
 
     // Refueling / Charging aura
-    if (r.isCharging) {
+    if (r.isRefueling) {
       ctx.strokeStyle = 'rgba(69, 229, 140, 0.75)';
       ctx.lineWidth = 2;
       ctx.beginPath();

@@ -243,7 +243,7 @@ export class HudUI {
 
     // Update hover tooltip with exact numbers on demand (zero screen clutter!)
     const phys = this.game.getCargoPhysics();
-    this.podViewport.title = `Diesel ${Math.round(r.battery)}/${r.maxBattery}L · Signal ${Math.round(
+    this.podViewport.title = `Diesel ${Math.round(r.fuel)}/${r.maxFuel}L · Signal ${Math.round(
       r.signal * 100
     )}% · Cargo ${phys.totalCargoKg}kg (${phys.frontWeightPct}F/${
       100 - phys.frontWeightPct

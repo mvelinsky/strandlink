@@ -48,7 +48,7 @@ export const ATTACHMENT_SPECS: Record<FrontAttachment, AttachmentSpec> = {
     shortName: 'NONE',
     massKg: 0,
     cost: 0,
-    desc: 'Zero nose weight. Best agility, ground clearance, and battery efficiency.',
+    desc: 'Zero nose weight. Best agility, ground clearance, and fuel efficiency.',
   },
   grader: {
     id: 'grader',
@@ -140,8 +140,29 @@ export interface DeckItem {
   gridH: number;
   deckX: number;
   deckY: number;
+  deckZ: number; // 0 = bed floor, 1 = mid stack, 2 = top stack
+  strapped: boolean;
+  strapStress?: number; // 0..1+ live tension on tie-down strap (snaps at >= 1.0)
+  slideX?: number;  // Live physical lateral shift in deck-cell units (-1..+1)
+  slideY?: number;  // Live physical longitudinal shift in deck-cell units (-1..+1)
+  slideVx?: number;
+  slideVy?: number;
   color: string;
   destCode?: string;
+}
+
+export interface DroppedCargo {
+  id: string;
+  item: DeckItem;
+  x: number;
+  y: number;
+  vx: number;
+  vy: number;
+  angle: number;
+  omega: number;
+  zHeight: number;
+  vz: number;
+  droppedAt: number;
 }
 
 export interface Boulder {
@@ -181,17 +202,12 @@ export interface CargoPhysics {
   massRatio: number;     // totalMassKg / roverDryKg (1.0+)
   cgLong: number;        // -1 (rear) .. +1 (front)
   cgLat: number;         // -1 (left) .. +1 (right)
+  cgZ: number;           // 0 (empty/floor) .. 1+ (vertical stack height factor)
   frontWeightPct: number;
   leftWeightPct: number;
   inertiaFactor: number; // 1.0+ rotational inertia multiplier
-}
-
-export interface RoverUpgrades {
-  treads: number;   // 0..3 better offroad traction & slope climb
-  battery: number;  // 0..3 max battery & solar trickle
-  cargo: number;    // 0..3 extra deck rows
-  winch: number;    // 0..3 range & pull force
-  antenna: number;  // 0..3 extra rover signal tolerance
+  strappedCount: number;
+  unstrappedTopCount: number;
 }
 
 export interface AutoMule {
@@ -216,6 +232,7 @@ export interface Particle {
   maxLife: number;
   size: number;
   color: string;
+  deposit?: 'mud' | 'dirt'; // lands as a persistent fleck when it expires
 }
 
 export interface ScannerWave {

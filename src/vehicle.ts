@@ -12,7 +12,7 @@ export interface PhysicsWorld {
   getSlopeGradient(x: number, y: number): Vec2;
   getRiverFlowAt(x: number, y: number): { vx: number; vy: number };
   getSignalStrength(x: number, y: number, antennaBonus?: number): number;
-  isInChargeZone(x: number, y: number): boolean;
+  isInRefuelZone(x: number, y: number): boolean;
   interactWheelPatch(
     wx: number,
     wy: number,
@@ -74,6 +74,7 @@ export interface WheelDebug {
 export interface SideViewAxleTelemetry {
   id: string;
   rx: number;
+  terrain: TerrainType;
   sinkCm: number;
   mudDepthCm: number;
   bearingK: number;
@@ -124,16 +125,18 @@ export interface VehicleState {
   y: number;
   vx: number;
   vy: number;
+  aLong: number; // Real integrated chassis longitudinal acceleration (px/s^2)
+  aLat: number;  // Real integrated chassis lateral acceleration (px/s^2)
   angle: number;
   omega: number;
   steerAngle: number;
   slip: number;
   speed: number;
   terrain: TerrainType;
-  battery: number; // Liters of diesel fuel
-  maxBattery: number;
+  fuel: number; // Liters of diesel fuel
+  maxFuel: number;
   signal: number;
-  isCharging: boolean;
+  isRefueling: boolean;
   isBraking: boolean;
   isReversing: boolean;
   brakePressure: number;
@@ -265,6 +268,7 @@ export class VehicleController {
     const axlesInit: SideViewAxleTelemetry[] = spec.axles.map((a) => ({
       id: a.id,
       rx: a.rx,
+      terrain: 'road',
       sinkCm: 0,
       mudDepthCm: 0,
       bearingK: 900,
@@ -283,16 +287,18 @@ export class VehicleController {
       y,
       vx: 0,
       vy: 0,
+      aLong: 0,
+      aLat: 0,
       angle,
       omega: 0,
       steerAngle: 0,
       slip: 0,
       speed: 0,
       terrain: 'road',
-      battery: baseFuel,
-      maxBattery: baseFuel,
+      fuel: baseFuel,
+      maxFuel: baseFuel,
       signal: 1,
-      isCharging: false,
+      isRefueling: false,
       isBraking: false,
       isReversing: false,
       brakePressure: 0,
@@ -410,12 +416,11 @@ export class VehicleController {
     dt: number,
     world: PhysicsWorld,
     cargoPhys: CargoPhysics,
-    treadLevel: number,
-    _fuelTankLevel: number,
-    winchLevel: number,
-    antennaBonus: number,
-    hasGrader: boolean
+    hasGrader = false
   ): VehicleStepResult {
+    const treadLevel = 0;
+    const winchLevel = 0;
+    const antennaBonus = 0;
     const spec = r.spec ?? DEFAULT_VEHICLE_SPEC;
     const { pressingUp, pressingDown, steer, boosting } = input;
 
@@ -447,7 +452,7 @@ export class VehicleController {
 
     r.terrain = world.getTerrainAt(r.x, r.y);
     r.signal = world.getSignalStrength(r.x, r.y, antennaBonus);
-    r.isCharging = world.isInChargeZone(r.x, r.y);
+    r.isRefueling = world.isInRefuelZone(r.x, r.y);
 
     const signalFactor =
       r.signal > 0.25 ? 1 : r.signal > 0.04 ? 0.45 + r.signal * 2 : 0.12;
@@ -487,12 +492,15 @@ export class VehicleController {
     let minRx = Infinity;
     let maxRx = -Infinity;
     let sumRx = 0;
+    let sumTrack = 0;
     for (const w of wheels) {
       if (w.rx < minRx) minRx = w.rx;
       if (w.rx > maxRx) maxRx = w.rx;
       sumRx += w.rx;
+      sumTrack += Math.abs(w.ry);
     }
     const span = Math.max(12, maxRx - minRx);
+    const trackWidth = Math.max(12, (sumTrack / numWheels) * 2);
     const meanRx = sumRx / numWheels;
     let sumRxVar = 0;
     for (const w of wheels) {
@@ -500,6 +508,16 @@ export class VehicleController {
       sumRxVar += d * d;
     }
     const safeRxVar = Math.max(10, sumRxVar);
+
+    // True 3D Center-of-Gravity height (world-px scale matching rx & trackWidth):
+    // Dry chassis sits low (~5.6px); cargo sits higher (~9.5..18px) so heavy/tall loads
+    // physically amplify longitudinal & lateral weight transfer!
+    const dryMassKg = spec.dryMassKg;
+    const totalMassKg = Math.max(dryMassKg, cargoPhys.totalMassKg || dryMassKg);
+    const extraMassKg = Math.max(0, totalMassKg - dryMassKg);
+    const hDryPx = 6.2 + (clearanceCm - 26) * 0.14;
+    const hCargoPx = 11.5 + (cargoPhys.cgZ ?? 0) * 10.0;
+    const hCgPx = (dryMassKg * hDryPx + extraMassKg * hCargoPx) / totalMassKg;
 
     // CG shift from arranged cargo crates along chassis length
     const cgShiftX = Math.max(-span * 0.28, Math.min(span * 0.28, cargoPhys.cgLong * (span * 0.224)));
@@ -512,7 +530,8 @@ export class VehicleController {
     const groundSpeed = Math.hypot(r.vx, r.vy);
     const speedT = Math.max(0, Math.min(1, (groundSpeed - 30) / 165));
     const smoothSpeedT = speedT * speedT * (3 - 2 * speedT);
-    const hiLockRatio = 0.31; // narrows to ~31% lock at highway speeds
+    const superSpeedT = Math.max(0, Math.min(1, (groundSpeed - 200) / 360));
+    const hiLockRatio = 0.31 - superSpeedT * 0.16; // narrows from ~31% at 70 km/h down to ~15% at 200 km/h
     const baseMaxSteer =
       spec.maxSteerRad * (1 - smoothSpeedT * (1 - hiLockRatio)) * (0.65 + 0.35 * signalFactor);
 
@@ -535,7 +554,7 @@ export class VehicleController {
     const maxDelta = steerSlew * dt;
     r.steerAngle += Math.max(-maxDelta, Math.min(maxDelta, steerDiff));
 
-    const hasFuel = r.battery > 0.5;
+    const hasFuel = r.fuel > 0.5;
     const drivingThrottle = pressingUp || r.isReversing;
 
     // Automatic Gearbox + Transfer Case (HI: 1..5, LO: L1..L2 governed crawler)
@@ -569,8 +588,11 @@ export class VehicleController {
     const signedWheelSpeed =
       activeRatio !== 0 ? drivenWheelSpeedSum * Math.sign(activeRatio) : 0;
     const rpmScale = spec.redlineRpm / REDLINE_RPM;
+    const finalDriveMult = spec.finalDriveMult ?? 1.0;
+    const aeroDragMult = spec.aeroDragMult ?? 1.0;
+    const effectiveFinalDrive = FINAL_DRIVE_SCALE * finalDriveMult;
     const shaftRpm =
-      Math.max(0, signedWheelSpeed) * Math.abs(activeRatio) * FINAL_DRIVE_SCALE * rpmScale;
+      Math.max(0, signedWheelSpeed) * Math.abs(activeRatio) * effectiveFinalDrive * rpmScale;
     const converterStallRpm = signedWheelSpeed < -6 ? 2800 : r.lowRange ? 1550 : 1850;
     let targetRpm = IDLE_RPM;
     if (r.gear !== 0) {
@@ -583,7 +605,7 @@ export class VehicleController {
     r.rpm += (targetRpm - r.rpm) * Math.min(1, dt * rpmLerp);
 
     const groundEquivRpm =
-      Math.abs(vLongNow) * Math.abs(activeRatio) * FINAL_DRIVE_SCALE * rpmScale;
+      Math.abs(vLongNow) * Math.abs(activeRatio) * effectiveFinalDrive * rpmScale;
     if (r.gear >= 1 && r.shiftTimer <= 0) {
       const upshiftRpm = r.lowRange
         ? spec.redlineRpm * 0.66
@@ -610,7 +632,7 @@ export class VehicleController {
     r.torquePct = drivingThrottle && !isShiftingCut && hasFuel ? curveMult : 0;
 
     // Hydraulic Torque Converter stall multiplication
-    const turbineRpm = signedWheelSpeed * Math.abs(activeRatio) * FINAL_DRIVE_SCALE * rpmScale;
+    const turbineRpm = signedWheelSpeed * Math.abs(activeRatio) * effectiveFinalDrive * rpmScale;
     const convRatio = Math.max(-0.8, Math.min(1.0, turbineRpm / Math.max(IDLE_RPM, r.rpm)));
     const converterMult = convRatio < 0.82 ? 1 + (0.82 - convRatio) * 0.55 : 1.0;
     const lowRangeThrottleGovernor = r.lowRange ? 0.52 : 1.0;
@@ -669,29 +691,40 @@ export class VehicleController {
         !holdingBrakeStop && !drivingThrottle && r.brakePressure > 0.02 && Math.abs(vLong) > 6;
       const brakeTotal = brakeActive ? 620 * mass * r.brakePressure : 0;
 
-      // Chassis Belly Contact / High-Centering across all N wheels
-      let sumSink = 0;
-      for (let i = 0; i < numWheels; i++) sumSink += r.wheelSinksCm[i];
-      const avgSinkCm = sumSink / numWheels;
-      const bellyPenCm = Math.max(0, avgSinkCm - clearanceCm);
-      const bellyUnloadFrac = Math.min(0.68, bellyPenCm * 0.055);
-      const tireWeightFactor = 1 - bellyUnloadFrac;
+      // Per-wheel local belly contact: wheels that climbed onto firm ground keep 100% of their load!
+      let sumBellyPen = 0;
+      let sumBellyUnload = 0;
+      for (let i = 0; i < numWheels; i++) {
+        const localPen = Math.max(0, r.wheelSinksCm[i] - clearanceCm);
+        sumBellyPen += localPen;
+        sumBellyUnload += Math.min(0.68, localPen * 0.055);
+      }
+      const bellyPenCm = sumBellyPen / numWheels;
+      const bellyUnloadFrac = sumBellyUnload / numWheels;
       lastBellyPen = bellyPenCm;
       lastBellyUnloadPct = bellyUnloadFrac * 100;
 
-      // Universal N-Wheel Weight Distribution (exact rigid-body moment equilibrium!)
-      const approxLongForce = brakeActive ? -Math.sign(vLong) * brakeTotal : engineDriveForce;
-      const longTransfer = Math.max(-0.18, Math.min(0.18, -(approxLongForce / (gN + 1)) * 0.19));
-      const targetLongMoment = cgShiftX + longTransfer * span;
-      const longSlopeK = (targetLongMoment - meanRx) / safeRxVar;
-      const latTransfer = Math.max(-0.14, Math.min(0.14, (vLong * r.omega) / 1400));
+      // === REAL RIGID-BODY WEIGHT TRANSFER (Newton-Euler Moment Equilibrium) ===
+      // Driven by ACTUAL integrated chassis acceleration (aLong, aLat) + terrain slope gravity + 3D hCgPx!
+      // Zero hardcoded throttle guesses: spinning tires in mud produce low aLong -> no fake squat;
+      // heavy cargo raises both total mass AND hCgPx -> dramatically larger dive/squat/roll!
+      const slopeLong = slope.x * fwdX + slope.y * fwdY;
+      const slopeLat = slope.x * rightX + slope.y * rightY;
+      const gAccel = 340;
+      const gEffLong = (r.aLong ?? 0) / gAccel + slopeLong * 3.2;
+      const gEffLat = (r.aLat ?? 0) / gAccel + slopeLat * 3.2;
 
-      const leftSideFrac = Math.max(0.18, baseWLeft - latTransfer);
-      const rightSideFrac = Math.max(0.18, baseWRight + latTransfer);
+      const targetLongMoment = cgShiftX - gEffLong * hCgPx;
+      const longSlopeK = (targetLongMoment - meanRx) / safeRxVar;
+      const latTransfer = gEffLat * (hCgPx / trackWidth);
+
+      const leftSideFrac = Math.max(0.02, baseWLeft - latTransfer);
+      const rightSideFrac = Math.max(0.02, baseWRight + latTransfer);
 
       let loadWeightSum = 0;
       for (const w of wheels) {
-        const fLong = Math.max(0.08 / numWheels, 1 / numWheels + longSlopeK * (w.rx - meanRx));
+        // Tires can only push up against the road (cannot pull down -> clamp at 0 if wheel lifts!)
+        const fLong = Math.max(0.01 / numWheels, 1 / numWheels + longSlopeK * (w.rx - meanRx));
         const fSide = w.isLeft ? leftSideFrac * 2 : rightSideFrac * 2;
         const rawW = fLong * fSide;
         wheelGrossLoads[w.idx] = rawW;
@@ -755,8 +788,8 @@ export class VehicleController {
           ? 58
           : 36
         : activeRatio !== 0
-        ? (290 / Math.abs(activeRatio)) * rpmScale
-        : 260;
+        ? (290 / (Math.abs(activeRatio) * finalDriveMult)) * rpmScale
+        : 260 / finalDriveMult;
 
       for (const w of wheels) {
         const wx = r.x + w.rx * fwdX + w.ry * rightX;
@@ -774,7 +807,9 @@ export class VehicleController {
         }
 
         const grossWheelLoad = wheelGrossLoads[w.idx];
-        const normalLoad = grossWheelLoad * tireWeightFactor;
+        const localPen = Math.max(0, r.wheelSinksCm[w.idx] - clearanceCm);
+        const localWeightFactor = 1 - Math.min(0.68, localPen * 0.055);
+        const normalLoad = grossWheelLoad * localWeightFactor;
 
         // Patch velocity in chassis frame -> rotated into THIS wheel's steering frame
         const vPatchLong = vLong - r.omega * w.ry;
@@ -880,7 +915,7 @@ export class VehicleController {
 
         const rollDrag =
           (vWheelLong * (surf.rollRes * 0.011) +
-            vWheelLong * Math.abs(vWheelLong) * (surf.viscDrag * 0.25)) *
+            vWheelLong * Math.abs(vWheelLong) * (surf.viscDrag * 0.25 * aeroDragMult)) *
             wheelShareScale +
           bulldozeFx;
         sumRoll += surf.rollRes / numWheels;
@@ -939,9 +974,13 @@ export class VehicleController {
 
           const fxWorld = fxChassis * fwdX + fyChassis * rightX;
           const fyWorld = fxChassis * fwdY + fyChassis * rightY;
-          const obsLocked = brakeActive && patchSpd > 16 && sx < -0.52;
+          const obsLocked =
+            brakeActive && patchSpd > 16 && sx * Math.sign(vWheelLong || 1) < -0.52;
           const obsSpinning =
-            !brakeActive && drivingThrottle && sx > 0.36 && Math.abs(slipVelLong) > 18;
+            !brakeActive &&
+            drivingThrottle &&
+            sx * Math.sign(r.wheelSpeeds[w.idx] || 1) > 0.36 &&
+            Math.abs(slipVelLong) > 18;
           stepWheelsDebug.push({
             id: w.id,
             axleIdx: w.axleIdx,
@@ -1030,6 +1069,12 @@ export class VehicleController {
         sumTorque += lf * wLat * 0.35;
       }
 
+      const instALong = (worldFx * fwdX + worldFy * fwdY) / mass;
+      const instALat = (worldFx * rightX + worldFy * rightY) / mass;
+      const accelLerp = Math.min(1, subDt * 28); // Suspension pitch/roll compliance (~35ms)
+      r.aLong = (r.aLong ?? 0) + (instALong - (r.aLong ?? 0)) * accelLerp;
+      r.aLat = (r.aLat ?? 0) + (instALat - (r.aLat ?? 0)) * accelLerp;
+
       r.vx += (worldFx / mass) * subDt;
       r.vy += (worldFy / mass) * subDt;
       r.omega += (sumTorque / Iz) * subDt;
@@ -1061,6 +1106,7 @@ export class VehicleController {
       sideAxles.push({
         id: a.id,
         rx: a.rx,
+        terrain: wL?.terrain ?? r.terrain,
         sinkCm: 0.5 * (r.wheelSinksCm[li] + r.wheelSinksCm[ri]),
         mudDepthCm: wL && wR ? 0.5 * (wL.mudDepthCm + wR.mudDepthCm) : 0,
         bearingK: wL && wR ? 0.5 * (wL.bearingK + wR.bearingK) : 900,
@@ -1089,40 +1135,70 @@ export class VehicleController {
     if (drivingThrottle && hasFuel) {
       fuelBurnPerSec =
         (0.9 + rpmFrac * 2.1) * mass * avgPowerMult * spec.fuelBurnMult * (boosting ? 1.75 : 1.0);
-      r.battery = Math.max(0, r.battery - fuelBurnPerSec * dt);
-    } else if (hasFuel && !r.isCharging) {
+      r.fuel = Math.max(0, r.fuel - fuelBurnPerSec * dt);
+    } else if (hasFuel && !r.isRefueling) {
       fuelBurnPerSec = 0.06 * spec.fuelBurnMult;
-      r.battery = Math.max(0, r.battery - fuelBurnPerSec * dt);
+      r.fuel = Math.max(0, r.fuel - fuelBurnPerSec * dt);
     }
     if (r.winchActive && r.winchTarget && hasFuel) {
       fuelBurnPerSec += 2.0;
-      r.battery = Math.max(0, r.battery - 2.0 * dt);
+      r.fuel = Math.max(0, r.fuel - 2.0 * dt);
     }
-    if (r.isCharging) {
-      r.battery = Math.min(r.maxBattery, r.battery + 36 * spec.fuelTankMult * dt);
+    if (r.isRefueling) {
+      r.fuel = Math.min(r.maxFuel, r.fuel + 36 * spec.fuelTankMult * dt);
     }
 
-    // Boulder collisions scaled to vehicle half-width
+    // Oriented Bounding Box (OBB) boulder collisions matching spec.length x spec.width!
     let maxImpact = 0;
-    const roverRad = Math.max(12, spec.width * 0.72);
+    const halfL = spec.length * 0.5;
+    const halfW = spec.width * 0.5;
+    const cosA = Math.cos(r.angle);
+    const sinA = Math.sin(r.angle);
     for (const b of world.boulders) {
-      const dx = r.x - b.x;
-      const dy = r.y - b.y;
-      const dist = Math.hypot(dx, dy);
-      const minDist = roverRad + b.radius;
-      if (dist < minDist && dist > 0.001) {
-        const nx = dx / dist;
-        const ny = dy / dist;
-        r.x = b.x + nx * minDist;
-        r.y = b.y + ny * minDist;
-        const impact = Math.abs(r.vx * nx + r.vy * ny);
-        if (impact > maxImpact) maxImpact = impact;
-        r.vx = (r.vx - 1.45 * (r.vx * nx + r.vy * ny) * nx) * 0.52;
-        r.vy = (r.vy - 1.45 * (r.vx * nx + r.vy * ny) * ny) * 0.52;
-        const fwdX = Math.cos(r.angle);
-        const fwdY = Math.sin(r.angle);
-        const cross = fwdX * ny - fwdY * nx;
-        r.omega += cross * Math.min(3.5, impact * 0.025);
+      const dx = b.x - r.x;
+      const dy = b.y - r.y;
+      const localX = dx * cosA + dy * sinA;
+      const localY = -dx * sinA + dy * cosA;
+      const closestX = Math.max(-halfL, Math.min(halfL, localX));
+      const closestY = Math.max(-halfW, Math.min(halfW, localY));
+      const diffX = localX - closestX;
+      const diffY = localY - closestY;
+      const dist = Math.hypot(diffX, diffY);
+
+      if (dist < b.radius) {
+        let localNx = 0;
+        let localNy = 0;
+        let overlap = 0;
+        if (dist > 0.001) {
+          localNx = -diffX / dist;
+          localNy = -diffY / dist;
+          overlap = b.radius - dist;
+        } else {
+          // Center inside OBB: push along shallowest axis
+          const penX = halfL - Math.abs(localX);
+          const penY = halfW - Math.abs(localY);
+          if (penX < penY) {
+            localNx = localX > 0 ? -1 : 1;
+            overlap = penX + b.radius;
+          } else {
+            localNy = localY > 0 ? -1 : 1;
+            overlap = penY + b.radius;
+          }
+        }
+        const nx = localNx * cosA - localNy * sinA;
+        const ny = localNx * sinA + localNy * cosA;
+        r.x += nx * overlap;
+        r.y += ny * overlap;
+
+        const vDotN = r.vx * nx + r.vy * ny;
+        if (vDotN < 0) {
+          const impact = -vDotN;
+          if (impact > maxImpact) maxImpact = impact;
+          r.vx = (r.vx - 1.45 * vDotN * nx) * 0.52;
+          r.vy = (r.vy - 1.45 * vDotN * ny) * 0.52;
+          const leverArm = closestX * localNy - closestY * localNx;
+          r.omega += leverArm * Math.min(0.25, impact * 0.0022);
+        }
       }
     }
 

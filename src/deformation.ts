@@ -108,6 +108,28 @@ export class DeformationField {
     if (y1 > this.dirtyMaxY) this.dirtyMaxY = y1;
   }
 
+  /** Land a flung clump: tiny raised fleck + soft mud/churn tint. Persistent, zero per-frame cost. */
+  depositFleck(wx: number, wy: number, radiusCells: number, lift: number, kind: number) {
+    const ccx = Math.floor(wx / DEFORM_CELL);
+    const ccy = Math.floor(wy / DEFORM_CELL);
+    const r = Math.max(0.6, radiusCells);
+    const ri = Math.ceil(r);
+    for (let oy = -ri; oy <= ri; oy++) {
+      for (let ox = -ri; ox <= ri; ox++) {
+        const cx = ccx + ox;
+        const cy = ccy + oy;
+        if (cx < 1 || cy < 1 || cx >= this.cols - 1 || cy >= this.rows - 1) continue;
+        const f = 1 - Math.hypot(ox, oy) / (r + 0.5);
+        if (f <= 0) continue;
+        const i = cy * this.cols + cx;
+        this.heightMm[i] = Math.max(-32000, Math.min(32000, this.heightMm[i] + Math.round(lift * f)));
+        this.stain[i] = Math.min(255, this.stain[i] + Math.round(110 * f));
+        this.stainKind[i] = kind;
+      }
+    }
+    this.markDirty(ccx - ri - 1, ccy - ri - 1, ccx + ri + 1, ccy + ri + 1);
+  }
+
   /** Bilinear physical rut depth (cm >= 0) directly from the carved heightfield! */
   getRutDepthCm(wx: number, wy: number): number {
     const gx = wx / DEFORM_CELL - 0.5;
@@ -707,8 +729,11 @@ export class DeformationField {
         // Ambient occlusion in recessed troughs + sunlit warm highlights on raised berms!
         const depthNorm = Math.max(0, Math.min(1, -h / 240));
         const bermNorm = Math.max(0, Math.min(1, h / 90));
-        const ao = 1 - depthNorm * 0.56 + bermNorm * 0.26;
-        const slopeLight = 1 + shade * 1.45; // Crisp 3D directional lighting!
+        // Soften shallow surface disturbance: relief contrast ramps up with actual depth/slope
+        const dist = Math.min(1, Math.abs(h) / 140 + Math.hypot(dhx, dhy) / 90);
+        const prom = 0.08 + 0.92 * dist * dist * (3 - 2 * dist);
+        const ao = 1 - depthNorm * 0.56 * prom + bermNorm * 0.26 * prom;
+        const slopeLight = 1 + shade * 1.45 * prom; // Directional lighting, gentle when shallow
         const roughGrain = sk === STAIN_CHURN ? grain * 15 : grain * 5;
 
         let rr = Math.round(baseR * ao * slopeLight + roughGrain);
@@ -739,7 +764,7 @@ export class DeformationField {
         // Alpha blends seamlessly into underlying base terrain wherever deformation exists
         const reliefMag = Math.min(1, (Math.abs(h) / 55) + (Math.hypot(dhx, dhy) / 38));
         const stainMag = st / 255;
-        const alphaFrac = Math.min(0.92, Math.max(reliefMag * 0.88, stainMag * 0.62));
+        const alphaFrac = Math.min(0.92, Math.max(reliefMag * 0.88 * (0.3 + 0.7 * prom), stainMag * 0.5));
 
         data[pIdx] = Math.max(8, Math.min(235, rr));
         data[pIdx + 1] = Math.max(8, Math.min(235, gg));

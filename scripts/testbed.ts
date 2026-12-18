@@ -64,7 +64,7 @@ export class TestbedWorld implements PhysicsWorld {
   getSlopeGradient(x: number, y: number) { return this.slopeFn(x, y); }
   getRiverFlowAt(x: number, y: number) { return this.flowFn(x, y); }
   getSignalStrength() { return 1; }
-  isInChargeZone() { return false; }
+  isInRefuelZone() { return false; }
 
   sampleSoilAt(x: number, y: number): SoilSample {
     const t = this.getTerrainAt(x, y);
@@ -158,9 +158,12 @@ export class SimulationRun {
       massRatio: (dryKg + cargoKg) / dryKg,
       cgLong: cfg.cgLong ?? 0,
       cgLat: cfg.cgLat ?? 0,
+      cgZ: 0,
       frontWeightPct: Math.round(50 + (cfg.cgLong ?? 0) * 42),
       leftWeightPct: Math.round(50 - (cfg.cgLat ?? 0) * 42),
       inertiaFactor: 1.0,
+      strappedCount: 0,
+      unstrappedTopCount: 0,
     };
     this.state = this.ctrl.createInitialState(
       cfg.startX ?? 500,
@@ -192,10 +195,6 @@ export class SimulationRun {
         this.dt,
         this.world,
         this.cargo,
-        this.treadLevel,
-        0,
-        0,
-        0,
         false
       );
       this.t += this.dt;
@@ -212,7 +211,7 @@ export class SimulationRun {
         slipAngleDeg: this.state.debug.slipAngleDeg,
         gear: this.state.gear,
         rpm: this.state.rpm,
-        fuelL: this.state.battery,
+        fuelL: this.state.fuel,
         wheelSpeeds: [...this.state.wheelSpeeds] as [number, number, number, number],
         slipRatios: [
           w[0]?.slipRatio ?? 0,

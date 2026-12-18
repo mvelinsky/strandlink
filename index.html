@@ -25,13 +25,7 @@
 
     <!-- Top-Right: Ultra-Compact Utility Pill -->
     <div id="hud-top-right">
-      <select id="vehicle-select" class="level-select vehicle-select" title="Swap Vehicle Chassis (Saved Automatically)">
-        <option value="r09_4x4">R-09 4×4</option>
-        <option value="runner_rwd">RUNNER RWD</option>
-        <option value="pioneer_fwd">PIONEER FWD</option>
-        <option value="atlas_6x6">ATLAS 6×6</option>
-        <option value="goliath_10x10">GOLIATH 10×10</option>
-      </select>
+      <select id="vehicle-select" class="level-select vehicle-select" title="Swap Vehicle Chassis (Saved Automatically)"></select>
       <div class="util-divider"></div>
       <select id="level-select" class="level-select" title="Switch Map (Saved Automatically)">
         <option value="frontier">FRONTIER</option>
@@ -163,7 +157,6 @@
         <div class="modal-tabs">
           <button class="tab-btn active" data-tab="contracts">CONTRACTS</button>
           <button class="tab-btn" data-tab="fabricate">BUILD KITS</button>
-          <button class="tab-btn" data-tab="upgrades">ROVER UPGRADES</button>
           <button class="tab-btn" data-tab="network">AUTOMATION</button>
         </div>
 
@@ -176,26 +169,21 @@
       <div class="modal-window cargo-window">
         <div class="modal-header">
           <div>
-            <div class="modal-kicker">UNIT R-09 // LOADOUT, WEIGHT &amp; BALANCE</div>
+            <div class="modal-kicker" id="cargo-modal-kicker">LOADOUT, WEIGHT &amp; BALANCE</div>
             <h2>CARGO DECK &amp; EQUIPMENT</h2>
           </div>
           <div class="modal-header-right">
+            <button id="btn-strap-all" class="icon-btn">STRAP TOP</button>
             <button id="btn-rotate-crate" class="icon-btn">ROTATE [R]</button>
-            <button id="btn-auto-balance" class="icon-btn">AUTO-BALANCE</button>
+            <button id="btn-auto-balance" class="icon-btn">AUTO-PACK</button>
             <button id="btn-close-cargo" class="close-btn">✕ [TAB]</button>
           </div>
         </div>
         <div class="cargo-layout">
           <div class="deck-stage">
-            <div class="deck-axis-label">▲ FRONT AXLE (NOSE) ▲</div>
-            <div class="deck-chassis-wrap">
-              <div class="deck-side-label">L</div>
-              <div id="cargo-grid" class="cargo-grid"></div>
-              <div class="deck-side-label">R</div>
-            </div>
-            <div class="deck-axis-label">▼ REAR AXLE ▼</div>
+            <div id="cargo-grid" class="cargo-iso-wrap"></div>
             <div class="deck-hint" id="deck-hint">
-              Click a crate to pick it up · Press [R] to rotate · Click cell to place
+              Drag crates to stack sky-high · [R] Rotate · Right-click crate to 🔒 Strap
             </div>
           </div>
           <div class="cargo-telemetry" id="cargo-telemetry"></div>
@@ -208,7 +196,7 @@
       <div class="modal-window help-window">
         <div class="modal-header">
           <div>
-            <div class="modal-kicker">FIELD MANUAL // UNIT R-09</div>
+            <div class="modal-kicker">FIELD MANUAL // STRANDLINK</div>
             <h2>CONTROLS &amp; FIELD SYSTEMS</h2>
           </div>
           <button id="btn-close-help" class="close-btn">✕</button>

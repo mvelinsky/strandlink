@@ -14,13 +14,13 @@ import {
   CargoPhysics,
   Contract,
   DeckItem,
+  DroppedCargo,
   FrontAttachment,
   LevelId,
   MATERIAL_SPECS,
   MaterialType,
   Particle,
   RoadSite,
-  RoverUpgrades,
   ScannerWave,
   Vec2,
 } from './types';
@@ -60,15 +60,9 @@ export class Game {
   rover!: VehicleState;
 
   credits = 320;
-  upgrades: RoverUpgrades = {
-    treads: 0,
-    battery: 0,
-    cargo: 0,
-    winch: 0,
-    antenna: 0,
-  };
 
   contracts: Contract[] = [];
+  droppedCargo: DroppedCargo[] = [];
   autoMules: AutoMule[] = [];
   particles: Particle[] = [];
   scannerWaves: ScannerWave[] = [];
@@ -90,8 +84,9 @@ export class Game {
   private contractIdCounter = 1;
   private muleIdCounter = 1;
   private time = 0;
-  private lowBatteryWarned = false;
+  private lowFuelWarned = false;
   private lowSignalWarned = false;
+  private dropIdCounter = 1;
 
   private readonly constructionHooks: ConstructionHooks = {
     toast: (text, tone) => this.onToast({ text, tone }),
@@ -115,14 +110,14 @@ export class Game {
     this.world = new World(levelId, 4209);
 
     this.contracts = [];
+    this.droppedCargo = [];
     this.autoMules = [];
     this.particles = [];
     this.scannerWaves = [];
     this.currentNearBunker = null;
-    this.upgrades = { treads: 0, battery: 0, cargo: 0, winch: 0, antenna: 0 };
     this.cargo.reset();
     const spec = VEHICLE_SPECS[this.vehicleId] ?? VEHICLE_SPECS.r09_4x4;
-    this.cargo.configureDeck(spec.deckCols, spec.deckRows);
+    this.cargo.configureDeck(spec.deckCols, spec.deckRows, spec.maxDeckLayers, spec.strapCapacity);
     this.construction.reset();
     this.vehicle.resetControls();
 
@@ -132,24 +127,23 @@ export class Game {
     const startAngle = levelId === 'proving' ? 0 : -Math.PI / 2;
     this.rover = this.vehicle.createInitialState(startX, startY, startAngle, spec);
     const baseFuel = Math.round((levelId === 'proving' ? 1000 : 100) * spec.fuelTankMult);
-    this.rover.maxBattery = baseFuel;
-    this.rover.battery = baseFuel;
+    this.rover.maxFuel = baseFuel;
+    this.rover.fuel = baseFuel;
     this.cam.x = startX;
     this.cam.y = startY;
 
     this.credits = levelId === 'proving' ? 9999 : 320;
     this.generateInitialContracts();
 
-    const rows = this.deckRows;
     if (levelId === 'proving') {
-      this.cargo.addMaterial('bridge', rows);
-      this.cargo.addMaterial('gravel', rows);
-      this.cargo.addMaterial('gravel', rows);
+      this.cargo.addMaterial('bridge');
+      this.cargo.addMaterial('gravel');
+      this.cargo.addMaterial('gravel');
     } else {
-      this.cargo.addMaterial('relay', rows);
-      this.cargo.addMaterial('gravel', rows);
-      this.cargo.addMaterial('gravel', rows);
-      this.cargo.addMaterial('cement', rows);
+      this.cargo.addMaterial('relay');
+      this.cargo.addMaterial('gravel');
+      this.cargo.addMaterial('gravel');
+      this.cargo.addMaterial('cement');
     }
 
     this.onBunkerChange(this.world.getNearestBunker(this.rover.x, this.rover.y));
@@ -158,21 +152,24 @@ export class Game {
 
   // Facade accessors for Renderer & UI
   get deckCols(): number { return this.cargo.cols; }
-  get deckRows(): number { return this.cargo.getRows(this.upgrades.cargo); }
+  get deckRows(): number { return this.cargo.rows; }
+  get deckMaxLayers(): number { return this.cargo.maxLayers; }
+  get deckStrapCapacity(): number { return this.cargo.strapCapacity; }
+  get deckStrappedCount(): number { return this.cargo.getStrappedCount(); }
   get deckItems(): DeckItem[] { return this.cargo.items; }
-  get maxCargoSlots(): number { return this.deckCols * this.deckRows; }
+  get maxCargoSlots(): number { return this.cargo.getTotalCapacitySlots(); }
   get usedCargoSlots(): number { return this.cargo.getUsedSlots(); }
   get equippedAttachment(): FrontAttachment { return this.cargo.equippedAttachment; }
   get blueprint(): BlueprintState { return this.construction.blueprint; }
   get activeBuild(): ActiveBuildState | null { return this.construction.activeBuild; }
   get nearActionRoadSite(): RoadSite | null { return this.construction.nearActionRoadSite; }
-  get winchRange(): number { return 190 + this.upgrades.winch * 50; }
-  get antennaBonus(): number { return this.upgrades.antenna * 85; }
+  get winchRange(): number { return 200; }
+  get antennaBonus(): number { return 0; }
   get activeContracts(): Contract[] { return this.contracts.filter((c) => c.accepted); }
 
   getMaterialCount(type: MaterialType): number { return this.cargo.getMaterialCount(type); }
   getCargoPhysics(): CargoPhysics {
-    return this.cargo.computePhysics(this.deckRows, this.rover.spec.dryMassKg);
+    return this.cargo.computePhysics(this.rover.spec.dryMassKg);
   }
 
   selectVehicle(id: VehicleId) {
@@ -180,18 +177,18 @@ export class Game {
     if (!spec) return;
     this.vehicleId = id;
     const prev = this.rover;
-    const fuelFrac = prev ? prev.battery / Math.max(1, prev.maxBattery) : 1;
+    const fuelFrac = prev ? prev.fuel / Math.max(1, prev.maxFuel) : 1;
     const next = this.vehicle.createInitialState(prev.x, prev.y, prev.angle, spec);
     const maxFuel = Math.round(
-      (this.levelId === 'proving' ? 1000 : 100 + this.upgrades.battery * 45) * spec.fuelTankMult
+      (this.levelId === 'proving' ? 1000 : 100) * spec.fuelTankMult
     );
-    next.maxBattery = maxFuel;
-    next.battery = Math.max(10, Math.round(maxFuel * fuelFrac));
+    next.maxFuel = maxFuel;
+    next.fuel = Math.max(10, Math.round(maxFuel * fuelFrac));
     this.rover = next;
     this.vehicle.resetControls();
     this.construction.cancelBlueprint();
-    this.cargo.configureDeck(spec.deckCols, spec.deckRows);
-    this.cargo.autoBalance(this.deckRows);
+    this.cargo.configureDeck(spec.deckCols, spec.deckRows, spec.maxDeckLayers, spec.strapCapacity);
+    this.cargo.autoBalance();
     this.sound.playDeploy(true);
     this.onToast({
       text: `${spec.name.toUpperCase()} (${spec.drivetrainTag} · ${spec.axles.length * 2}W)`,
@@ -199,18 +196,23 @@ export class Game {
     });
     this.onContractsChanged();
   }
+
   getDynamicShortcuts() { return this.cargo.getDynamicShortcuts(); }
 
-  canPlaceOnDeck(x: number, y: number, w: number, h: number, ignoreId?: string): boolean {
-    return this.cargo.canPlace(x, y, w, h, this.deckRows, ignoreId);
+  canPlaceOnDeck(x: number, y: number, z: number, w: number, h: number, ignoreId?: string): boolean {
+    return this.cargo.canPlace(x, y, z, w, h, ignoreId);
+  }
+
+  hasStackedDependents(itemId: string): boolean {
+    return this.cargo.hasStackedDependents(itemId);
   }
 
   findOpenDeckSpot(w: number, h: number, ignoreId?: string) {
-    return this.cargo.findOpenSpot(w, h, this.deckRows, ignoreId);
+    return this.cargo.findOpenSpot(w, h, ignoreId);
   }
 
-  moveDeckItem(itemId: string, x: number, y: number, w: number, h: number): boolean {
-    const ok = this.cargo.moveItem(itemId, x, y, w, h, this.deckRows);
+  moveDeckItem(itemId: string, x: number, y: number, z: number, w: number, h: number): boolean {
+    const ok = this.cargo.moveItem(itemId, x, y, z, w, h);
     if (ok) {
       this.sound.playDeploy(false);
       this.onContractsChanged();
@@ -218,8 +220,30 @@ export class Game {
     return ok;
   }
 
+  toggleDeckStrap(itemId: string): boolean {
+    const res = this.cargo.toggleStrap(itemId);
+    if (!res.ok) {
+      this.sound.playError();
+      if (res.reason) this.onToast({ text: res.reason, tone: 'warn' });
+      return false;
+    }
+    this.sound.playDeploy(false);
+    this.onContractsChanged();
+    return true;
+  }
+
+  strapAllTopCargo() {
+    const count = this.cargo.strapTopPriority();
+    this.sound.playDeploy(false);
+    this.onToast({
+      text: `Secured ${count}/${this.deckStrapCapacity} tie-down straps (top layers prioritized).`,
+      tone: 'info',
+    });
+    this.onContractsChanged();
+  }
+
   autoBalanceDeck() {
-    this.cargo.autoBalance(this.deckRows);
+    this.cargo.autoBalance();
     this.sound.playDeploy(false);
     this.onContractsChanged();
   }
@@ -388,10 +412,10 @@ export class Game {
     const c = this.contracts.find((x) => x.id === contractId && !x.accepted);
     if (!c) return false;
     const dest = this.world.bunkers.find((b) => b.id === c.toId);
-    if (!this.cargo.addContractItem(c, dest?.code, this.deckRows)) {
+    if (!this.cargo.addContractItem(c, dest?.code)) {
       this.sound.playError();
       this.onToast({
-        text: 'No room on Cargo Deck! Rearrange [TAB] or upgrade Cargo Rack.',
+        text: 'No room on 3D Cargo Deck! Rearrange or stack [TAB], or swap to a larger rig.',
         tone: 'warn',
       });
       return false;
@@ -406,6 +430,27 @@ export class Game {
     return true;
   }
 
+  acceptContractAt(
+    contractId: string,
+    x: number,
+    y: number,
+    z: number,
+    w: number,
+    h: number
+  ): boolean {
+    const c = this.contracts.find((xItem) => xItem.id === contractId && !xItem.accepted);
+    if (!c) return false;
+    const dest = this.world.bunkers.find((b) => b.id === c.toId);
+    if (!this.cargo.addContractItemAt(c, dest?.code, x, y, z, w, h)) {
+      this.sound.playError();
+      return false;
+    }
+    c.accepted = true;
+    this.sound.playDeploy(false);
+    this.onContractsChanged();
+    return true;
+  }
+
   buyMaterial(type: MaterialType): boolean {
     const spec = MATERIAL_SPECS[type];
     if (this.credits < spec.cost) {
@@ -413,10 +458,10 @@ export class Game {
       this.onToast({ text: `Need $${spec.cost} for ${spec.name}.`, tone: 'warn' });
       return false;
     }
-    if (!this.cargo.addMaterial(type, this.deckRows)) {
+    if (!this.cargo.addMaterial(type)) {
       this.sound.playError();
       this.onToast({
-        text: `No ${spec.gridW}×${spec.gridH} space on Cargo Deck! Rearrange [TAB] first.`,
+        text: `No ${spec.gridW}×${spec.gridH} space on 3D Cargo Deck! Rearrange [TAB] first.`,
         tone: 'warn',
       });
       return false;
@@ -431,25 +476,27 @@ export class Game {
     return true;
   }
 
-  getUpgradeCost(key: keyof RoverUpgrades): number {
-    return 140 + this.upgrades[key] * 130;
-  }
-
-  buyUpgrade(key: keyof RoverUpgrades): boolean {
-    if (this.upgrades[key] >= 3) return false;
-    const cost = this.getUpgradeCost(key);
-    if (this.credits < cost) {
+  buyMaterialAt(
+    type: MaterialType,
+    x: number,
+    y: number,
+    z: number,
+    w: number,
+    h: number
+  ): boolean {
+    const spec = MATERIAL_SPECS[type];
+    if (this.credits < spec.cost) {
       this.sound.playError();
-      this.onToast({ text: `Need $${cost} for upgrade.`, tone: 'warn' });
+      this.onToast({ text: `Need $${spec.cost} for ${spec.name}.`, tone: 'warn' });
       return false;
     }
-    this.credits -= cost;
-    this.upgrades[key]++;
-    const baseFuel = this.levelId === 'proving' ? 1000 : 100;
-    this.rover.maxBattery = baseFuel + this.upgrades.battery * 45;
-    if (key === 'battery') this.rover.battery = this.rover.maxBattery;
-    this.sound.playDelivery();
-    this.onToast({ text: `Installed ${key.toUpperCase()} Mk.${this.upgrades[key]}!`, tone: 'good' });
+    if (!this.cargo.addMaterialAt(type, x, y, z, w, h)) {
+      this.sound.playError();
+      return false;
+    }
+    this.credits -= spec.cost;
+    this.sound.playDeploy(false);
+    this.onContractsChanged();
     return true;
   }
 
@@ -502,6 +549,8 @@ export class Game {
     this.rover.y = hub.y + (this.levelId === 'proving' ? 14 : 42);
     this.rover.vx = 0;
     this.rover.vy = 0;
+    this.rover.aLong = 0;
+    this.rover.aLat = 0;
     this.rover.omega = 0;
     this.rover.steerAngle = 0;
     this.rover.slip = 0;
@@ -516,14 +565,14 @@ export class Game {
     this.rover.rpm = 900;
     this.rover.gear = 0;
     this.rover.shiftTimer = 0;
-    this.rover.battery = this.rover.maxBattery;
+    this.rover.fuel = this.rover.maxFuel;
     this.rover.winchActive = false;
     this.rover.winchTarget = null;
     this.construction.reset();
     this.vehicle.resetControls();
     this.sound.playDeploy(false);
     this.onToast({
-      text: `Emergency Recall to ${hub.code} (-$${cost}). Battery restored.`,
+      text: `Emergency Recall to ${hub.code} (-$${cost}). Diesel refilled.`,
       tone: 'warn',
     });
   }
@@ -597,7 +646,7 @@ export class Game {
       this.cancelBlueprint();
     }
 
-    if (wantWinch && r.battery > 0.5) {
+    if (wantWinch && r.fuel > 0.5) {
       if (!r.winchActive) {
         const target = this.findWinchTarget();
         if (target) {
@@ -624,12 +673,26 @@ export class Game {
       dt,
       this.world,
       this.getCargoPhysics(),
-      this.upgrades.treads,
-      this.upgrades.battery,
-      this.upgrades.winch,
-      this.antennaBonus,
       this.equippedAttachment === 'grader'
     );
+
+    // Emergent 3D cargo inertia, strap tension & cascading avalanche delegated to CargoDeck
+    let snappedAny = false;
+    const { droppedCount } = this.cargo.stepInertia(r.aLong, r.aLat, res.boulderImpact, dt, {
+      onDrop: (item, sx, sy, svx, svy) => this.launchDroppedCrate(item, sx, sy, svx, svy),
+      onStrapSnap: () => {
+        if (!snappedAny) {
+          snappedAny = true;
+          this.sound.playError();
+        }
+        this.spawnDust(r.x, r.y, '#f5a623', 3);
+      },
+    });
+    if (droppedCount > 0) {
+      this.sound.playError();
+      this.onContractsChanged();
+    }
+    this.updateDroppedCargo(dt);
 
     if (res.inWater) {
       for (const c of this.activeContracts) {
@@ -656,6 +719,8 @@ export class Game {
       );
     }
 
+    this.throwSpinClumps(r.debug.wheels);
+
     if (r.signal < 0.22 && !this.lowSignalWarned) {
       this.lowSignalWarned = true;
       this.onToast({ text: 'SIGNAL WEAK! Deploy a Relay Tower before losing link.', tone: 'warn' });
@@ -663,11 +728,11 @@ export class Game {
       this.lowSignalWarned = false;
     }
 
-    if (r.battery < 18 && !this.lowBatteryWarned) {
-      this.lowBatteryWarned = true;
+    if (r.fuel < 18 && !this.lowFuelWarned) {
+      this.lowFuelWarned = true;
       this.onToast({ text: 'FUEL LOW! Head to a bunker, Fuel Depot, or Recall.', tone: 'bad' });
-    } else if (r.battery > 35) {
-      this.lowBatteryWarned = false;
+    } else if (r.fuel > 35) {
+      this.lowFuelWarned = false;
     }
 
     this.sound.updateEngine(r.rpm, res.drivingThrottle);
@@ -774,13 +839,129 @@ export class Game {
     }
   }
 
+  /** Spinning tires on soft ground fling clumps that land as persistent flecks */
+  private throwSpinClumps(wheels: { wx: number; wy: number; terrain: string; spinning: boolean; slipVel: number; sinkCm: number }[]) {
+    if (this.particles.length > 450) return;
+    const r = this.rover;
+    for (const w of wheels) {
+      if (!w.spinning) continue;
+      const mud = w.terrain === 'mud';
+      if (!mud && w.terrain !== 'dirt' && w.terrain !== 'sand') continue;
+      const power = Math.min(1, Math.abs(w.slipVel) / 70);
+      if (Math.random() > 0.35 + power * 0.5) continue;
+      const kickDir = w.slipVel >= 0 ? r.angle + Math.PI : r.angle;
+      const ang = kickDir + (Math.random() - 0.5) * 1.4;
+      const spd = 40 + Math.random() * 90 * (0.4 + power);
+      this.particles.push({
+        x: w.wx,
+        y: w.wy,
+        vx: Math.cos(ang) * spd + r.vx * 0.4,
+        vy: Math.sin(ang) * spd + r.vy * 0.4,
+        life: 0.35 + Math.random() * 0.4,
+        maxLife: 0.75,
+        size: 1.2 + Math.random() * 1.8,
+        color: mud ? '#3a2a1c' : w.terrain === 'sand' ? '#8a7448' : '#4a3d2c',
+        deposit: mud ? 'mud' : 'dirt',
+      });
+    }
+  }
+
   private updateParticles(dt: number) {
     for (let i = this.particles.length - 1; i >= 0; i--) {
       const p = this.particles[i];
       p.x += p.vx * dt;
       p.y += p.vy * dt;
+      if (p.deposit) {
+        const drag = Math.max(0, 1 - 2.2 * dt);
+        p.vx *= drag;
+        p.vy *= drag;
+      }
       p.life -= dt;
-      if (p.life <= 0) this.particles.splice(i, 1);
+      if (p.life <= 0) {
+        if (p.deposit) {
+          this.world.depositFleck(p.x, p.y, p.size * 0.55, 14 + p.size * 6, p.deposit === 'mud');
+        }
+        this.particles.splice(i, 1);
+      }
+    }
+  }
+
+  private launchDroppedCrate(item: DeckItem, sx: number, sy: number, svx: number, svy: number) {
+    const r = this.rover;
+    const fwdX = Math.cos(r.angle);
+    const fwdY = Math.sin(r.angle);
+    const rightX = -fwdY;
+    const rightY = fwdX;
+
+    if (item.kind === 'contract' && item.contractId) {
+      const c = this.contracts.find((x) => x.id === item.contractId);
+      if (c) c.condition = Math.max(15, c.condition - (c.fragile ? 14 : 6));
+    }
+
+    item.slideX = 0;
+    item.slideY = 0;
+    item.slideVx = 0;
+    item.slideVy = 0;
+    item.strapStress = 0;
+
+    const exitLat = sx * 24 + svx * 16 + (Math.random() - 0.5) * 26;
+    const exitLong = -sy * 24 - svy * 16 + (Math.random() - 0.5) * 26;
+    const worldExitVx = exitLong * fwdX + exitLat * rightX;
+    const worldExitVy = exitLong * fwdY + exitLat * rightY;
+
+    this.droppedCargo.push({
+      id: `drop-${this.dropIdCounter++}`,
+      item,
+      x: r.x + (sx * rightX - sy * fwdX) * 8 + (Math.random() - 0.5) * 8,
+      y: r.y + (sx * rightY - sy * fwdY) * 8 + (Math.random() - 0.5) * 8,
+      vx: r.vx * 0.65 + worldExitVx,
+      vy: r.vy * 0.65 + worldExitVy,
+      angle: r.angle,
+      omega: (Math.random() - 0.5) * 10 + (svx - svy) * 1.4,
+      zHeight: 4 + item.deckZ * 4,
+      vz: 12 + item.deckZ * 3 + Math.random() * 10,
+      droppedAt: this.time,
+    });
+  }
+
+  private updateDroppedCargo(dt: number) {
+    const r = this.rover;
+    for (let i = this.droppedCargo.length - 1; i >= 0; i--) {
+      const d = this.droppedCargo[i];
+      d.x = Math.max(24, Math.min(this.world.worldWidth - 24, d.x + d.vx * dt));
+      d.y = Math.max(24, Math.min(this.world.worldHeight - 24, d.y + d.vy * dt));
+      d.angle += d.omega * dt;
+
+      if (d.zHeight > 0 || d.vz !== 0) {
+        d.vz -= 68 * dt;
+        d.zHeight += d.vz * dt;
+        if (d.zHeight <= 0) {
+          d.zHeight = 0;
+          if (Math.abs(d.vz) > 10) {
+            d.vz = -d.vz * 0.35;
+            this.spawnDust(d.x, d.y, 'rgba(130, 120, 105, 0.55)', 3);
+          } else {
+            d.vz = 0;
+          }
+        }
+      }
+
+      const groundDrag = d.zHeight > 0.2 ? 0.8 : 5.2;
+      const drag = Math.max(0, 1 - groundDrag * dt);
+      d.vx *= drag;
+      d.vy *= drag;
+      d.omega *= Math.max(0, 1 - (d.zHeight > 0.2 ? 1.2 : 6.0) * dt);
+
+      if (this.time - d.droppedAt > 1.3) {
+        const dist = Math.hypot(d.x - r.x, d.y - r.y);
+        if (dist < 28) {
+          if (this.cargo.addRecoveredItem(d.item)) {
+            this.droppedCargo.splice(i, 1);
+            this.sound.playDeploy(false);
+            this.onContractsChanged();
+          }
+        }
+      }
     }
   }
 

@@ -110,7 +110,7 @@ export class SideViewUI {
     ctx.rotate(slopeTilt);
     ctx.translate(-centerX, -groundY);
 
-    // 2. Continuous Ground Strata (Dirt IS hard earth — NO fake slate bedrock under natural soil!)
+    // 2. Per-Axle Horizontal Soil Gradient (respects real terrain under EACH axle, e.g. front on asphalt, rear in mud!)
     const avgMudPx =
       axleNodes.length > 0
         ? axleNodes.reduce((acc, a) => acc + a.mudPx, 0) / axleNodes.length
@@ -119,84 +119,65 @@ export class SideViewUI {
       axleNodes.length > 0
         ? axleNodes.reduce((acc, a) => acc + a.bearingK, 0) / axleNodes.length
         : 900;
-    // Softness: 0 on firm packed dirt / road -> 1 on saturated deep bog
     const softness = Math.max(0, Math.min(1, (215 - avgBearingK) / 175));
     const isRigidSurface =
-      r.terrain === 'road' || r.terrain === 'bridge' || r.terrain === 'rock' || avgMudPx <= 1;
+      axleNodes.length > 0
+        ? axleNodes.every((a) => a.terrain === 'road' || a.terrain === 'bridge' || a.terrain === 'rock')
+        : r.terrain === 'road' || r.terrain === 'bridge' || r.terrain === 'rock';
 
-    if (isRigidSurface) {
-      // Solid engineered asphalt / pontoon deck / solid bedrock
-      ctx.fillStyle = r.terrain === 'rock' ? '#2c333b' : '#232c35';
-      ctx.fillRect(0, groundY, w + 40, h - groundY + 45);
+    const axleSoilRgb = (t: string, k: number): [number, number, number] => {
+      if (t === 'road' || t === 'bridge') return [35, 44, 53];
+      if (t === 'rock') return [44, 51, 59];
+      if (t === 'sand') return [130, 113, 77];
+      if (t === 'gravel') return [110, 117, 124];
+      if (t === 'water') return [36, 75, 94];
+      const s = Math.max(0, Math.min(1, (215 - k) / 175));
+      return [Math.round(78 - s * 22), Math.round(73 - s * 30), Math.round(57 - s * 26)];
+    };
 
-      ctx.fillStyle = 'rgba(135, 152, 168, 0.16)';
-      for (let rx = -24 - this.scrollOffset; rx < w + 30; rx += 24) {
-        ctx.fillRect(rx, groundY + 6, 10, 2);
-        ctx.fillRect(rx + 12, groundY + 14, 7, 2);
+    if (sortedByX.length > 0) {
+      const hGrad = ctx.createLinearGradient(0, groundY, w, groundY);
+      for (const a of sortedByX) {
+        const stop = Math.max(0, Math.min(1, a.x / w));
+        const [sr, sg, sb] = axleSoilRgb(a.terrain, a.bearingK);
+        hGrad.addColorStop(stop, `rgb(${sr}, ${sg}, ${sb})`);
       }
+      ctx.fillStyle = hGrad;
+      ctx.fillRect(0, groundY, w + 40, h - groundY + 45);
     } else {
-      // Continuous natural earth all the way down: smoothly compacts darker with depth!
-      // Dry packed dirt (softness ~0) = firm olive-brown earth; soft bog (softness ~1) = rich dark wet mud!
-      const topR =
-        r.terrain === 'sand'
-          ? 130
-          : r.terrain === 'gravel'
-          ? 110
-          : Math.round(78 - softness * 22);
-      const topG =
-        r.terrain === 'sand'
-          ? 113
-          : r.terrain === 'gravel'
-          ? 117
-          : Math.round(73 - softness * 30);
-      const topB =
-        r.terrain === 'sand'
-          ? 77
-          : r.terrain === 'gravel'
-          ? 124
-          : Math.round(57 - softness * 26);
-
-      const soilGrad = ctx.createLinearGradient(0, groundY, 0, h + 12);
-      soilGrad.addColorStop(0, `rgb(${topR}, ${topG}, ${topB})`);
-      soilGrad.addColorStop(
-        0.55,
-        `rgb(${Math.round(topR * 0.72)}, ${Math.round(topG * 0.70)}, ${Math.round(topB * 0.68)})`
-      );
-      soilGrad.addColorStop(
-        1,
-        `rgb(${Math.round(topR * 0.45)}, ${Math.round(topG * 0.44)}, ${Math.round(topB * 0.44)})`
-      );
-      ctx.fillStyle = soilGrad;
+      ctx.fillStyle = '#232c35';
       ctx.fillRect(0, groundY, w + 40, h - groundY + 45);
+    }
 
-      // Subtle scrolling soil grain / pebbles (gives ground motion cue without fake bedrock!)
-      ctx.fillStyle =
-        r.terrain === 'sand'
-          ? 'rgba(215, 195, 145, 0.16)'
-          : r.terrain === 'gravel'
-          ? 'rgba(210, 220, 230, 0.24)'
-          : `rgba(180, 165, 138, ${(0.14 - softness * 0.06).toFixed(2)})`;
-      for (let rx = -24 - this.scrollOffset; rx < w + 30; rx += 24) {
-        ctx.fillRect(rx, groundY + 7, 5, 1.5);
-        ctx.fillRect(rx + 11, groundY + 16, 4, 1.5);
-        ctx.fillRect(rx + 4, groundY + 26, 6, 1.5);
-      }
+    // Vertical depth compaction shadow (natural earth gets denser/darker deeper down)
+    const depthShade = ctx.createLinearGradient(0, groundY, 0, h + 12);
+    depthShade.addColorStop(0, 'rgba(0, 0, 0, 0)');
+    depthShade.addColorStop(0.55, isRigidSurface ? 'rgba(0, 0, 0, 0.14)' : 'rgba(6, 8, 10, 0.34)');
+    depthShade.addColorStop(1, isRigidSurface ? 'rgba(0, 0, 0, 0.28)' : 'rgba(4, 5, 7, 0.58)');
+    ctx.fillStyle = depthShade;
+    ctx.fillRect(0, groundY, w + 40, h - groundY + 45);
 
-      // If mud actually has a shallow hardpan floor (e.g. gravel-reinforced mud or shallow marsh <= 28cm),
-      // show a subtle deeper compacted clay seam — NEVER on firm dry dirt!
-      if (softness > 0.45 && avgMudPx > 4 && avgMudPx < 28 && sortedByX.length > 0) {
-        ctx.strokeStyle = 'rgba(140, 128, 114, 0.28)';
-        ctx.lineWidth = 1;
-        ctx.setLineDash([4, 4]);
-        ctx.beginPath();
-        ctx.moveTo(0, groundY + rearMost.mudPx);
-        for (const a of sortedByX) {
-          ctx.lineTo(a.x, groundY + a.mudPx);
-        }
-        ctx.lineTo(w + 40, groundY + frontMost.mudPx);
-        ctx.stroke();
-        ctx.setLineDash([]);
+    // Subtle scrolling soil/pavement grain
+    ctx.fillStyle = isRigidSurface
+      ? 'rgba(135, 152, 168, 0.16)'
+      : `rgba(185, 170, 142, ${(0.14 - softness * 0.05).toFixed(2)})`;
+    for (let rx = -24 - this.scrollOffset; rx < w + 30; rx += 24) {
+      ctx.fillRect(rx, groundY + 7, isRigidSurface ? 10 : 5, 1.8);
+      ctx.fillRect(rx + 12, groundY + 15, isRigidSurface ? 7 : 4, 1.8);
+    }
+
+    if (softness > 0.45 && avgMudPx > 4 && avgMudPx < 28 && sortedByX.length > 0) {
+      ctx.strokeStyle = 'rgba(140, 128, 114, 0.26)';
+      ctx.lineWidth = 1;
+      ctx.setLineDash([4, 4]);
+      ctx.beginPath();
+      ctx.moveTo(0, groundY + rearMost.mudPx);
+      for (const a of sortedByX) {
+        ctx.lineTo(a.x, groundY + a.mudPx);
       }
+      ctx.lineTo(w + 40, groundY + frontMost.mudPx);
+      ctx.stroke();
+      ctx.setLineDash([]);
     }
 
     // 4. Water overlay if wading
@@ -224,12 +205,12 @@ export class SideViewUI {
     ctx.lineTo(w + 40, groundY);
     ctx.stroke();
 
-    // 5. Compute chassis belly pose from front-most & rear-most axles + real spring compression under load!
+    // 5. Compute chassis belly pose + real spring compression (spans 0.2x empty up to 5.5x 5-ton overload!)
     const frontSquatPx = frontMost
-      ? Math.max(-3.2, Math.min(4.8, (frontMost.loadRatio - 1) * 3.6))
+      ? Math.max(-3.5, Math.min(8.5, (frontMost.loadRatio - 1) * 2.1))
       : 0;
     const rearSquatPx = rearMost
-      ? Math.max(-3.2, Math.min(4.8, (rearMost.loadRatio - 1) * 3.6))
+      ? Math.max(-3.5, Math.min(8.5, (rearMost.loadRatio - 1) * 2.1))
       : 0;
     const frontBellyY = frontMost
       ? groundY + frontMost.sinkPx - clearPx + frontSquatPx
@@ -274,19 +255,22 @@ export class SideViewUI {
     ctx.fill();
     ctx.stroke();
 
-    // Subtle visual CG balance diamond along chassis when carrying cargo
+    // Subtle visual CG balance diamond (shifts longitudinally AND vertically with 3D stack height!)
     const cargoPhys = this.game.getCargoPhysics();
     if (cargoPhys.totalCargoKg > 0) {
       const cgOffsetPx = ((cargoPhys.frontWeightPct - 50) / 30) * (bodyHalfPx * 0.65);
       const clampedCg = Math.max(-bodyHalfPx * 0.7, Math.min(bodyHalfPx * 0.7, cgOffsetPx));
+      const cgY = -7.5 - Math.min(16, (cargoPhys.cgZ ?? 0) * 12);
       const offBalance =
-        Math.abs(cargoPhys.cgLat) > 0.14 || Math.abs(cargoPhys.frontWeightPct - 50) > 12;
+        Math.abs(cargoPhys.cgLat) > 0.14 ||
+        Math.abs(cargoPhys.frontWeightPct - 50) > 12 ||
+        (cargoPhys.cgZ ?? 0) > 0.72;
       ctx.fillStyle = offBalance ? '#f5a623' : spec.accentColor;
       ctx.beginPath();
-      ctx.moveTo(clampedCg, -10.8);
-      ctx.lineTo(clampedCg + 3, -7.5);
-      ctx.lineTo(clampedCg, -4.2);
-      ctx.lineTo(clampedCg - 3, -7.5);
+      ctx.moveTo(clampedCg, cgY - 3.3);
+      ctx.lineTo(clampedCg + 3, cgY);
+      ctx.lineTo(clampedCg, cgY + 3.3);
+      ctx.lineTo(clampedCg - 3, cgY);
       ctx.closePath();
       ctx.fill();
     }
@@ -337,21 +321,47 @@ export class SideViewUI {
       ctx.stroke();
     }
 
-    // Rear cargo stack silhouette fitting inside rear bed
+    // Rear 3D cargo stack silhouette (scales crate height gently if stacked sky-high!)
     const bedStart = -bodyHalfPx + 3;
     const bedSpan = Math.max(18, cabBackX - bedStart - 3);
-    const slotW = Math.min(14, Math.max(9, bedSpan / 4));
-    const perRow = Math.max(2, Math.floor(bedSpan / (slotW + 1.5)));
-    const cargoItems = this.game.deckItems.slice(0, perRow * 2);
-    cargoItems.forEach((item, idx) => {
-      const cx = bedStart + (idx % perRow) * (slotW + 1.5);
-      const cy = idx < perRow ? -21 : -28.5;
+    const dRows = Math.max(1, this.game.deckRows);
+    const sortedDeck = [...this.game.deckItems]
+      .filter((it) => it.deckX >= 0 && it.deckY >= 0)
+      .sort((a, b) => a.deckZ - b.deckZ);
+    const maxZLayer = sortedDeck.reduce((m, it) => Math.max(m, it.deckZ + 1), 1);
+    const ch = Math.max(3.4, Math.min(6.5, 24 / Math.max(3, maxZLayer)));
+    for (const item of sortedDeck) {
+      const sy = item.slideY ?? 0;
+      const sx = item.slideX ?? 0;
+      const cx = bedStart + bedSpan * (1 - (item.deckY + item.gridH + sy) / dRows) + 0.5;
+      const cw = Math.max(5, (bedSpan * item.gridH) / dRows - 1);
+      const cy = -13 - (item.deckZ + 1) * (ch + 0.5);
+      const tilt = Math.max(-0.22, Math.min(0.22, -sy * 0.32 + sx * 0.14));
+
+      ctx.save();
+      ctx.translate(cx + cw * 0.5, cy + ch * 0.5);
+      ctx.rotate(tilt);
       ctx.fillStyle = item.color;
-      ctx.fillRect(cx, cy, slotW, 7);
-      ctx.strokeStyle = '#10161d';
-      ctx.lineWidth = 1;
-      ctx.strokeRect(cx, cy, slotW, 7);
-    });
+      ctx.fillRect(-cw * 0.5, -ch * 0.5, cw, ch);
+      ctx.strokeStyle = item.deckZ > 0 && !item.strapped ? '#ff5a5f' : '#10161d';
+      ctx.lineWidth = item.deckZ > 0 && !item.strapped ? 1.1 : 0.9;
+      ctx.strokeRect(-cw * 0.5, -ch * 0.5, cw, ch);
+      ctx.restore();
+
+      // Live strap tension visualization: amber (calm) -> orange (strained) -> pulsing crimson (near tensile limit!)
+      if (item.strapped) {
+        const t = Math.max(0, Math.min(1.2, item.strapStress ?? 0));
+        const strapColor =
+          t > 0.72 ? '#ff3b3f' : t > 0.36 ? '#ff8c24' : '#f5a623';
+        const vib = t > 0.72 ? Math.sin(now * 0.06 + item.deckZ) * 0.8 : 0;
+        ctx.strokeStyle = strapColor;
+        ctx.lineWidth = t > 0.65 ? 1.5 : 1.05;
+        ctx.beginPath();
+        ctx.moveTo(cx + cw * 0.5 + vib, cy);
+        ctx.lineTo(bedStart + bedSpan * (1 - (item.deckY + item.gridH * 0.5) / dRows), -13);
+        ctx.stroke();
+      }
+    }
 
     // Mounted Front Equipment
     if (this.game.equippedAttachment === 'grader') {
@@ -436,12 +446,12 @@ export class SideViewUI {
     ctx.clip();
 
     for (const a of axleNodes) {
-      const load = Math.max(0.05, Math.min(2.6, a.loadRatio));
-      // Nonlinear response so unloading vs heavy loading reads unmistakably at a glance
-      const intensity = Math.max(0, Math.min(1, (load - 0.15) / 1.55));
+      const load = Math.max(0.05, Math.min(6.0, a.loadRatio));
+      // Smooth wide-range compression curve: 1.0x empty = subtle, 2.5x = strong, 5.0x (5 tons) = massive crimson bloom!
+      const intensity = Math.max(0, Math.min(1, Math.log1p(load * 0.9) / Math.log1p(5.2)));
       const contactY = groundY + a.sinkPx;
-      const radX = a.wheelR * (0.65 + intensity * 0.95);
-      const radY = 4 + intensity * 19;
+      const radX = a.wheelR * (0.55 + intensity * 1.15);
+      const radY = 3 + intensity * 23;
 
       // Subsurface pressure bulb radiating downward from contact patch into ground
       ctx.save();
@@ -535,7 +545,7 @@ export class SideViewUI {
     // =========================================================================
     // DIEGETIC EDGE INSTRUMENTS
     // =========================================================================
-    this.drawFuelSightGlass(ctx, r.battery / Math.max(1, r.maxBattery), r.isCharging, slopeTilt, now);
+    this.drawFuelSightGlass(ctx, r.fuel / Math.max(1, r.maxFuel), r.isRefueling, slopeTilt, now);
     this.drawSignalArcs(ctx, w - 18, 22, r.signal, now);
   }
 

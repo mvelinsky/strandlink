@@ -77,7 +77,6 @@ export class World {
   wear: Float32Array;       // 0..1 smooth-rolling soil compaction
   mudDepthCm: Float32Array; // 0..55 cm deformable soil thickness over firm subsoil
   bearingK: Float32Array;   // Soil bearing stiffness (36 soft mud -> 160 dirt -> 900 asphalt)
-  rutDepthCm: Float32Array; // Physical excavated rut depth in cm (0..mudDepthCm)
   gravelFill: Float32Array; // 0..1 organic gravel reinforcement dumped onto ruts/mud
   riverFlow: { vx: number; vy: number }[];
   bunkers: Bunker[] = [];
@@ -103,7 +102,6 @@ export class World {
     this.wear = new Float32Array(size);
     this.mudDepthCm = new Float32Array(size);
     this.bearingK = new Float32Array(size);
-    this.rutDepthCm = new Float32Array(size);
     this.gravelFill = new Float32Array(size);
     this.riverFlow = new Array(size).fill(null).map(() => ({ vx: 0, vy: 0 }));
 
@@ -767,7 +765,6 @@ export class World {
         if (this.terrain[i] === 'water' || this.terrain[i] === 'road' || this.terrain[i] === 'bridge') continue;
         const falloff = 1 - d / radiusPx;
         this.gravelFill[i] = Math.min(1, this.gravelFill[i] + 0.45 + falloff * 0.55);
-        this.rutDepthCm[i] = Math.max(0, this.rutDepthCm[i] * (1 - falloff * 0.85));
       }
     }
 
@@ -885,6 +882,13 @@ export class World {
       const compMult = hasGrader ? 2.2 : 1.0;
       this.wear[i] = Math.min(1, this.wear[i] + workRate * 0.055 * compMult);
     }
+  }
+
+  /** A flung mud/dirt clump lands and permanently speckles the ground */
+  depositFleck(x: number, y: number, radiusCells: number, lift: number, mud: boolean) {
+    const t = this.getTerrainAt(x, y);
+    if (t === 'water' || t === 'rock') return;
+    this.deform.depositFleck(x, y, radiusCells, lift, mud ? 2 : 3);
   }
 
   /** Carve wide smoothed skidplate scrape down center ridge when chassis belly-drags */
@@ -1005,7 +1009,6 @@ export class World {
         const i = this.idx(col, row);
         if (this.terrain[i] !== 'water') {
           this.terrain[i] = terrain;
-          this.rutDepthCm[i] = 0; // Grading/graveling/paving stabilizes ruts!
           if (terrain === 'road') {
             this.mudDepthCm[i] = 0;
             this.bearingK[i] = 900;
@@ -1130,7 +1133,7 @@ export class World {
   }
 
   /** Returns true if position is within a bunker bay or solar charger pad */
-  isInChargeZone(x: number, y: number): boolean {
+  isInRefuelZone(x: number, y: number): boolean {
     for (const b of this.bunkers) {
       if (Math.hypot(x - b.x, y - b.y) < b.radius + 36) return true;
     }

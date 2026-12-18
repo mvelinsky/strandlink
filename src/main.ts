@@ -2,7 +2,7 @@ import { SoundEngine } from './audio';
 import { Game } from './game';
 import { Renderer } from './renderer';
 import { Bunker, LevelId } from './types';
-import { VEHICLE_SPECS, VehicleId } from './vehicles';
+import { VEHICLE_ORDER, VEHICLE_SPECS, VehicleId } from './vehicles';
 import { BunkerModalUI } from './ui/bunkerModal';
 import { CargoModalUI } from './ui/cargoModal';
 import { DebugOverlayUI } from './ui/debugOverlay';
@@ -29,6 +29,15 @@ function getSavedVehicle(): VehicleId {
   return raw && raw in VEHICLE_SPECS ? raw : 'r09_4x4';
 }
 
+// Populate vehicle selector from VEHICLE_ORDER (single source of truth)
+vehicleSelect.innerHTML = '';
+for (const id of VEHICLE_ORDER) {
+  const opt = document.createElement('option');
+  opt.value = id;
+  opt.textContent = VEHICLE_SPECS[id].shortName;
+  vehicleSelect.appendChild(opt);
+}
+
 const initialLevel = getSavedLevel();
 const initialVehicle = getSavedVehicle();
 levelSelect.value = initialLevel;
@@ -41,7 +50,7 @@ renderer.resize();
 renderer.bakeMinimap(game);
 
 const cargoModal = new CargoModalUI(game, sound);
-const bunkerModal = new BunkerModalUI(game);
+const bunkerModal = new BunkerModalUI(game, sound);
 const debugOverlay = new DebugOverlayUI(game);
 const sideView = new SideViewUI(game);
 const hud = new HudUI(game, sound, () => openCargo());
@@ -98,6 +107,7 @@ window.addEventListener('keydown', (e) => {
 
   if (e.code === 'Escape') {
     if (cargoModal.isOpen && cargoModal.cancelHeld()) return;
+    if (bunkerModal.openBunker && bunkerModal.cancelHeld()) return;
     if (game.blueprint.active) {
       game.cancelBlueprint();
       hud.renderDynamicBar();
@@ -109,6 +119,11 @@ window.addEventListener('keydown', (e) => {
 
   if (cargoModal.isOpen) {
     if (e.code === 'KeyR') cargoModal.rotateHeld();
+    return;
+  }
+
+  if (bunkerModal.openBunker) {
+    if (e.code === 'KeyR') bunkerModal.rotateHeld();
     return;
   }
 
