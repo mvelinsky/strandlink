@@ -1,0 +1,248 @@
+<!DOCTYPE html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>STRANDLINK // Surface Rover Logistics</title>
+    <link rel="stylesheet" href="/src/style.css" />
+  </head>
+  <body>
+    <canvas id="game-canvas"></canvas>
+
+    <!-- Signal Static Overlay -->
+    <div id="static-overlay"></div>
+
+    <!-- Top HUD Bar -->
+    <div id="hud-top">
+      <div class="hud-brand">
+        <span class="brand-dot"></span>
+        <span class="brand-title">STRANDLINK</span>
+        <span class="brand-sub">// UNIT R-09</span>
+      </div>
+
+      <div class="hud-metrics">
+        <div class="metric-card">
+          <div class="metric-label">CREDITS</div>
+          <div class="metric-value credits" id="hud-credits">$250</div>
+        </div>
+        <div class="metric-card">
+          <div class="metric-label">DIESEL FUEL</div>
+          <div class="bar-wrap">
+            <div class="bar-fill battery" id="hud-battery-bar"></div>
+          </div>
+          <div class="metric-sub" id="hud-battery-text">100L</div>
+        </div>
+        <div class="metric-card">
+          <div class="metric-label">SIGNAL</div>
+          <div class="bar-wrap">
+            <div class="bar-fill signal" id="hud-signal-bar"></div>
+          </div>
+          <div class="metric-sub" id="hud-signal-text">STRONG</div>
+        </div>
+        <div class="metric-card clickable" id="btn-cargo-card" title="Open Cargo Deck Manager [TAB]">
+          <div class="metric-label">CARGO DECK [TAB]</div>
+          <div class="bar-wrap">
+            <div class="bar-fill cargo" id="hud-cargo-bar"></div>
+          </div>
+          <div class="metric-sub" id="hud-cargo-text">0 kg · BALANCED</div>
+        </div>
+        <div class="metric-card">
+          <div class="metric-label">TERRAIN</div>
+          <div class="metric-value terrain-val" id="hud-terrain">PACKED DIRT</div>
+        </div>
+      </div>
+
+      <div class="hud-actions">
+        <select id="level-select" class="level-select" title="Select Map (Saved Automatically)">
+          <option value="frontier">MAP: FRONTIER</option>
+          <option value="proving">MAP: PROVING GROUND</option>
+        </select>
+        <button id="btn-debug" class="icon-btn" title="Toggle Physics & ICE Debug Overlay [F3 or `]">DBG</button>
+        <button id="btn-audio" class="icon-btn" title="Toggle Audio">SFX: ON</button>
+        <button id="btn-recover" class="icon-btn warn" title="Emergency Recall to Hub (-$40)">RECALL</button>
+        <button id="btn-help" class="icon-btn" title="Controls & Guide">?</button>
+      </div>
+    </div>
+
+    <!-- Left Active Manifest Panel -->
+    <div id="hud-manifest">
+      <div class="panel-header">
+        <span>ACTIVE CONTRACTS</span>
+        <span id="manifest-count" class="badge">0</span>
+      </div>
+      <div id="manifest-list" class="manifest-list">
+        <div class="empty-hint">Dock at a bunker [F] to accept delivery contracts.</div>
+      </div>
+    </div>
+
+    <!-- Bottom Dynamic Inventory Shortcuts & Rover Tools -->
+    <div id="hud-bottom">
+      <div class="deploy-bar" id="deploy-bar">
+        <!-- Populated dynamically from Cargo Deck inventory (1-5) -->
+      </div>
+      <div class="controls-strip">
+        <span><kbd>WASD</kbd> Drive</span>
+        <span><kbd>E</kbd>/<kbd>RMB</kbd> Winch</span>
+        <span><kbd>SPACE</kbd> Scan</span>
+        <span><kbd>1-5</kbd> Deck Shortcuts</span>
+        <span><kbd>V</kbd> Survey Road</span>
+        <span><kbd>TAB</kbd> Cargo &amp; Gear</span>
+        <span><kbd>F</kbd> Dock</span>
+      </div>
+    </div>
+
+    <!-- Road Site Material Action Prompt -->
+    <div id="road-prompt" class="hidden" style="position:fixed;bottom:164px;left:50%;transform:translateX(-50%);z-index:12;">
+      <div class="dock-prompt-inner" style="border-color: var(--amber);">
+        <span id="road-prompt-text">ROAD SITE NEEDS GRAVEL</span>
+        <button id="btn-road-action" class="primary-btn" style="background: var(--amber);">UNLOAD [B]</button>
+      </div>
+    </div>
+
+    <!-- Dock Prompt Banner -->
+    <div id="dock-prompt" class="hidden">
+      <div class="dock-prompt-inner">
+        <span id="dock-prompt-name">HUB-01 ALPHA</span>
+        <button id="btn-open-dock" class="primary-btn">OPEN TERMINAL [F]</button>
+      </div>
+    </div>
+
+    <!-- Toast Notifications -->
+    <div id="toast-container"></div>
+
+    <!-- Bottom-Left Drivetrain / Tachometer HUD -->
+    <div id="hud-drivetrain">
+      <div class="dt-top">
+        <div class="dt-gear" id="dt-gear">N</div>
+        <div class="dt-speed-wrap">
+          <div class="dt-speed" id="dt-speed">0</div>
+          <div class="dt-unit">KM/H</div>
+        </div>
+        <div class="dt-leds">
+          <span class="dt-led" id="led-spin">SPIN</span>
+          <span class="dt-led" id="led-lock">LOCK</span>
+        </div>
+      </div>
+      <div class="dt-bar-row">
+        <div class="dt-bar-head">
+          <span>RPM</span>
+          <span id="dt-rpm-text">900</span>
+        </div>
+        <div class="dt-tach-track">
+          <div class="dt-tach-fill" id="dt-rpm-bar"></div>
+          <div class="dt-redline"></div>
+        </div>
+      </div>
+      <div class="dt-bar-row">
+        <div class="dt-bar-head">
+          <span>TORQUE CURVE</span>
+          <span id="dt-torque-text">0%</span>
+        </div>
+        <div class="bar-wrap">
+          <div class="bar-fill torque" id="dt-torque-bar"></div>
+        </div>
+      </div>
+    </div>
+
+    <!-- Toggleable Physics & ICE Debug Overlay [F3 or `] -->
+    <div id="debug-overlay" class="hidden">
+      <div class="dbg-header">
+        <span>ICE &amp; 4-WHEEL TELEMETRY</span>
+        <span style="color:var(--text-dim)">[F3 / `]</span>
+      </div>
+      <canvas id="debug-curve-canvas" width="276" height="84"></canvas>
+      <div id="debug-stats" class="dbg-stats"></div>
+      <div class="dbg-subhead">WHEEL PATCHES (GRN=GRIP · AMB=SPIN · RED=LOCK)</div>
+      <div id="debug-wheels" class="dbg-wheels"></div>
+    </div>
+
+    <!-- Minimap Container -->
+    <div id="minimap-wrap">
+      <canvas id="minimap-canvas" width="210" height="160"></canvas>
+      <div class="minimap-label">TOPO // SIGNAL MAP</div>
+    </div>
+
+    <!-- Bunker Terminal Modal -->
+    <div id="bunker-modal" class="modal-backdrop hidden">
+      <div class="modal-window">
+        <div class="modal-header">
+          <div>
+            <div class="modal-kicker">UNDERGROUND BUNKER TERMINAL</div>
+            <h2 id="modal-bunker-name">HUB-01 ALPHA</h2>
+          </div>
+          <div class="modal-header-right">
+            <div class="modal-credits" id="modal-credits">$250</div>
+            <button id="btn-close-modal" class="close-btn">✕ [ESC]</button>
+          </div>
+        </div>
+
+        <div class="modal-tabs">
+          <button class="tab-btn active" data-tab="contracts">CONTRACTS</button>
+          <button class="tab-btn" data-tab="fabricate">BUILD KITS</button>
+          <button class="tab-btn" data-tab="upgrades">ROVER UPGRADES</button>
+          <button class="tab-btn" data-tab="network">AUTOMATION</button>
+        </div>
+
+        <div class="modal-body" id="modal-body"></div>
+      </div>
+    </div>
+
+    <!-- Cargo & Equipment Manager Modal -->
+    <div id="cargo-modal" class="modal-backdrop hidden">
+      <div class="modal-window cargo-window">
+        <div class="modal-header">
+          <div>
+            <div class="modal-kicker">UNIT R-09 // LOADOUT, WEIGHT &amp; BALANCE</div>
+            <h2>CARGO DECK &amp; EQUIPMENT</h2>
+          </div>
+          <div class="modal-header-right">
+            <button id="btn-rotate-crate" class="icon-btn">ROTATE [R]</button>
+            <button id="btn-auto-balance" class="icon-btn">AUTO-BALANCE</button>
+            <button id="btn-close-cargo" class="close-btn">✕ [TAB]</button>
+          </div>
+        </div>
+        <div class="cargo-layout">
+          <div class="deck-stage">
+            <div class="deck-axis-label">▲ FRONT AXLE (NOSE) ▲</div>
+            <div class="deck-chassis-wrap">
+              <div class="deck-side-label">L</div>
+              <div id="cargo-grid" class="cargo-grid"></div>
+              <div class="deck-side-label">R</div>
+            </div>
+            <div class="deck-axis-label">▼ REAR AXLE ▼</div>
+            <div class="deck-hint" id="deck-hint">
+              Click a crate to pick it up · Press [R] to rotate · Click cell to place
+            </div>
+          </div>
+          <div class="cargo-telemetry" id="cargo-telemetry"></div>
+        </div>
+      </div>
+    </div>
+
+    <!-- Help Modal -->
+    <div id="help-modal" class="modal-backdrop hidden">
+      <div class="modal-window help-window">
+        <div class="modal-header">
+          <div>
+            <div class="modal-kicker">FIELD MANUAL // UNIT R-09</div>
+            <h2>HOW TO PLAY STRANDLINK</h2>
+          </div>
+          <button id="btn-close-help" class="close-btn">✕</button>
+        </div>
+        <div class="modal-body help-body">
+          <p>Humanity lives underground. You remotely pilot surface rover <strong>R-09</strong> to reconnect isolated bunkers and build permanent surface logistics.</p>
+          <ul>
+            <li><strong>Signal Network:</strong> Stay inside cyan signal bubbles. Outside signal range, static builds and your rover slows to a halt. Carry and deploy <strong>Relay Towers [1]</strong> on high ground to expand your reach permanently!</li>
+            <li><strong>Terrain &amp; Desire Paths:</strong> Mud, sand, rivers, and steep slopes drain battery and kill traction. Driving the same route packs down dirt into faster trails.</li>
+            <li><strong>Winch [E or Right-Click]:</strong> Hold to grapple onto nearby rocks, boulders, bunkers, or placed <strong>Anchor Posts [5]</strong> to haul yourself up cliffs or out of deep mud.</li>
+            <li><strong>Infrastructure:</strong> Place <strong>Bridges [3]</strong> across rivers/bogs, <strong>Road Mats [4]</strong> for high-speed highways, and <strong>Solar Chargers [2]</strong> for remote pit stops.</li>
+            <li><strong>Deliveries &amp; Auto-Mules:</strong> Dock at bunkers <strong>[F]</strong> to accept delivery contracts, upgrade your rover, and deploy autonomous <strong>Mule Drones</strong> between connected outposts for passive income!</li>
+          </ul>
+          <button id="btn-start-play" class="primary-btn full-width">DEPLOY TO SURFACE</button>
+        </div>
+      </div>
+    </div>
+
+    <script type="module" src="/src/main.ts"></script>
+  </body>
+</html>
