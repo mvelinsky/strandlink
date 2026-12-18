@@ -733,6 +733,40 @@ console.log('\n[13] Universal N-Wheel Solver (RWD, FWD, 6x6 AWD, 10x10 AWS)');
     'Ctrl+W (gentle throttle) digs shallower & avoids wheelspin in loose sand vs mashing W',
     `gentleSpin=${gentleSpinFrames} (sink=${gentleR.wheelSinksCm[0].toFixed(1)}cm) vs mashSpin=${mashSpinFrames} (sink=${mashR.wheelSinksCm[0].toFixed(1)}cm)`
   );
+
+  // 12) Overloaded truck sinks deeper & loses progress in dirt, sand, and mud
+  const dirtWorld = new MockWorld('dirt');
+  const emptyDirt = new VehicleController();
+  const emptyDirtR = emptyDirt.createInitialState(500, 2000, 0);
+  sim(emptyDirt, emptyDirtR, dirtWorld, 4.0, () => ({ ...IDLE_INPUT, pressingUp: true }), makeCargo({ totalCargoKg: 0 }));
+
+  const heavyDirt = new VehicleController();
+  const heavyDirtR = heavyDirt.createInitialState(500, 2000, 0);
+  sim(heavyDirt, heavyDirtR, dirtWorld, 4.0, () => ({ ...IDLE_INPUT, pressingUp: true }), makeCargo({ totalCargoKg: 1400 }));
+
+  const emptyDirtSink = emptyDirtR.wheelSinksCm.reduce((a, b) => a + b, 0) / emptyDirtR.wheelSinksCm.length;
+  const heavyDirtSink = heavyDirtR.wheelSinksCm.reduce((a, b) => a + b, 0) / heavyDirtR.wheelSinksCm.length;
+  expect(
+    heavyDirtSink > emptyDirtSink && heavyDirtR.x < emptyDirtR.x - 40,
+    'Overloaded 1400kg truck sinks deeper & covers less distance in dirt than empty truck',
+    `heavySink=${heavyDirtSink.toFixed(2)}cm dist=${(heavyDirtR.x - 500).toFixed(1)}px vs emptySink=${emptyDirtSink.toFixed(2)}cm dist=${(emptyDirtR.x - 500).toFixed(1)}px`
+  );
+
+  const heavySand = new VehicleController();
+  const heavySandR = heavySand.createInitialState(500, 2000, 0);
+  sim(heavySand, heavySandR, sandGentleWorld, 4.0, () => ({ ...IDLE_INPUT, pressingUp: true }), makeCargo({ totalCargoKg: 1400 }));
+
+  const medSand = new VehicleController();
+  const medSandR = medSand.createInitialState(500, 2000, 0);
+  sim(medSand, medSandR, sandGentleWorld, 4.0, () => ({ ...IDLE_INPUT, pressingUp: true }), makeCargo({ totalCargoKg: 600 }));
+
+  const medSandSink = medSandR.wheelSinksCm.reduce((a, b) => a + b, 0) / medSandR.wheelSinksCm.length;
+  const heavySandSink = heavySandR.wheelSinksCm.reduce((a, b) => a + b, 0) / heavySandR.wheelSinksCm.length;
+  expect(
+    heavySandSink > medSandSink && heavySandR.x < medSandR.x,
+    'Overloaded 1400kg truck sinks deeper & covers less distance in loose sand than 600kg truck',
+    `heavySink=${heavySandSink.toFixed(2)}cm dist=${(heavySandR.x - 500).toFixed(1)}px vs medSink=${medSandSink.toFixed(2)}cm dist=${(medSandR.x - 500).toFixed(1)}px`
+  );
 }
 
 console.log(`\n=== SUMMARY: ${passed} PASSED, ${failed} FAILED ===\n`);
