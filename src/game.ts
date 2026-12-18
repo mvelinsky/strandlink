@@ -640,6 +640,7 @@ export class Game {
       (this.keys.has('KeyD') || this.keys.has('ArrowRight') ? 1 : 0) -
       (this.keys.has('KeyA') || this.keys.has('ArrowLeft') ? 1 : 0);
     const boosting = this.keys.has('ShiftLeft') || this.keys.has('ShiftRight');
+    const gentle = this.keys.has('ControlLeft') || this.keys.has('ControlRight');
     const wantWinch = this.keys.has('KeyE') || this.mouseRightDown;
 
     if (this.blueprint.active && (pressingUp || pressingDown || steer !== 0)) {
@@ -669,7 +670,7 @@ export class Game {
 
     const res = this.vehicle.step(
       r,
-      { pressingUp, pressingDown, steer, boosting, wantWinch },
+      { pressingUp, pressingDown, steer, boosting, gentle, wantWinch },
       dt,
       this.world,
       this.getCargoPhysics(),

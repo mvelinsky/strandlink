@@ -129,6 +129,13 @@ window.addEventListener('keydown', (e) => {
 
   if (game.paused) return;
 
+  if (
+    e.ctrlKey &&
+    (e.code === 'KeyW' || e.code === 'KeyS' || e.code === 'ArrowUp' || e.code === 'ArrowDown')
+  ) {
+    e.preventDefault();
+  }
+
   game.keys.add(e.code);
 
   if (e.code === 'KeyR' && game.blueprint.active) {

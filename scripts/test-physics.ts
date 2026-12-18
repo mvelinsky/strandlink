@@ -711,6 +711,28 @@ console.log('\n[13] Universal N-Wheel Solver (RWD, FWD, 6x6 AWD, 10x10 AWS)');
     'Reversing under throttle in deep mud triggers negative-slip wheelspin telemetry',
     `revSpinFrames=${revMudSpinFrames} sawNegSlip=${sawNegSlip}`
   );
+
+  // 11) Ctrl+W (gentle throttle) in loose sand/dirt reduces wheelspin & sinkage vs mashing full throttle
+  const sandGentleWorld = new MockWorld('sand');
+  const mashCtrl = new VehicleController();
+  const mashR = mashCtrl.createInitialState(500, 2000, 0, VEHICLE_SPECS.rally_4x4);
+  let mashSpinFrames = 0;
+  sim(mashCtrl, mashR, sandGentleWorld, 2.0, () => ({ ...IDLE_INPUT, pressingUp: true }), makeCargo(), (_t, s) => {
+    if (s.wheelsSpinning) mashSpinFrames++;
+  });
+
+  const gentleCtrl = new VehicleController();
+  const gentleR = gentleCtrl.createInitialState(500, 2000, 0, VEHICLE_SPECS.rally_4x4);
+  let gentleSpinFrames = 0;
+  sim(gentleCtrl, gentleR, sandGentleWorld, 2.0, () => ({ ...IDLE_INPUT, pressingUp: true, gentle: true }), makeCargo(), (_t, s) => {
+    if (s.wheelsSpinning) gentleSpinFrames++;
+  });
+
+  expect(
+    gentleSpinFrames < mashSpinFrames * 0.25 && gentleR.wheelSinksCm[0] < mashR.wheelSinksCm[0],
+    'Ctrl+W (gentle throttle) digs shallower & avoids wheelspin in loose sand vs mashing W',
+    `gentleSpin=${gentleSpinFrames} (sink=${gentleR.wheelSinksCm[0].toFixed(1)}cm) vs mashSpin=${mashSpinFrames} (sink=${mashR.wheelSinksCm[0].toFixed(1)}cm)`
+  );
 }
 
 console.log(`\n=== SUMMARY: ${passed} PASSED, ${failed} FAILED ===\n`);

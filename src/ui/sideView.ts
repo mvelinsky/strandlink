@@ -426,11 +426,12 @@ export class SideViewUI {
       ctx.fillStyle = `rgba(${lipR}, ${lipG}, ${lipB}, ${lipAlpha.toFixed(2)})`;
       ctx.fillRect(0, groundY, w + 40, 42);
 
-      if (r.debug.vLong > 5) {
+      if (Math.abs(r.debug.vLong) > 5) {
+        const bowDir = r.debug.vLong >= 0 ? 1 : -1;
         for (const a of axleNodes) {
           if (a.sinkPx > 3) {
             ctx.beginPath();
-            ctx.arc(a.x + a.wheelR * 0.88, groundY, Math.min(7, a.sinkPx * 0.4), Math.PI, 0);
+            ctx.arc(a.x + bowDir * a.wheelR * 0.88, groundY, Math.min(7, a.sinkPx * 0.4), Math.PI, 0);
             ctx.fill();
           }
         }
@@ -516,10 +517,11 @@ export class SideViewUI {
         ? '#7cd8f7'
         : '#7c786a';
 
+    const sprayDir = r.isReversing || r.gear < 0 ? 1 : -1;
     const spawnProb = Math.min(0.7, 1.4 / Math.max(2, axleNodes.length));
     for (const a of axleNodes) {
       if (a.spinning && Math.random() < spawnProb) {
-        this.spawnSpray(a.x - a.wheelR * 0.6, groundY - 2, sprayColor);
+        this.spawnSpray(a.x + sprayDir * a.wheelR * 0.6, groundY - 2, sprayColor, sprayDir);
       }
     }
 
@@ -766,11 +768,11 @@ export class SideViewUI {
     ctx.restore();
   }
 
-  private spawnSpray(x: number, y: number, color: string) {
+  private spawnSpray(x: number, y: number, color: string, dirX: number) {
     this.particles.push({
       x,
       y,
-      vx: -35 - Math.random() * 55,
+      vx: dirX * (35 + Math.random() * 55),
       vy: -30 - Math.random() * 45,
       life: 0.3 + Math.random() * 0.18,
       size: 2 + Math.random() * 2.2,

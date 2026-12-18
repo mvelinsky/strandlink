@@ -46,6 +46,7 @@ export interface VehicleInput {
   pressingDown: boolean;
   steer: number; // -1..1
   boosting: boolean;
+  gentle?: boolean; // Ctrl modifier: feathered throttle & threshold braking
   wantWinch: boolean;
 }
 
@@ -422,7 +423,7 @@ export class VehicleController {
     const winchLevel = 0;
     const antennaBonus = 0;
     const spec = r.spec ?? DEFAULT_VEHICLE_SPEC;
-    const { pressingUp, pressingDown, steer, boosting } = input;
+    const { pressingUp, pressingDown, steer, boosting, gentle = false } = input;
 
     // Ensure dynamic arrays match spec (in case spec was swapped externally)
     const numAxles = spec.axles.length;
@@ -593,7 +594,8 @@ export class VehicleController {
     const effectiveFinalDrive = FINAL_DRIVE_SCALE * finalDriveMult;
     const shaftRpm =
       Math.max(0, signedWheelSpeed) * Math.abs(activeRatio) * effectiveFinalDrive * rpmScale;
-    const converterStallRpm = signedWheelSpeed < -6 ? 2800 : r.lowRange ? 1550 : 1850;
+    const converterStallRpm =
+      signedWheelSpeed < -6 ? 2800 : r.lowRange ? 1550 : gentle ? 1300 : 1850;
     let targetRpm = IDLE_RPM;
     if (r.gear !== 0) {
       targetRpm = drivingThrottle
@@ -611,6 +613,8 @@ export class VehicleController {
         ? spec.redlineRpm * 0.66
         : boosting
         ? spec.redlineRpm * 0.88
+        : gentle
+        ? spec.redlineRpm * 0.50
         : spec.redlineRpm * 0.766;
       const downshiftRpm = drivingThrottle ? spec.redlineRpm * 0.41 : spec.redlineRpm * 0.3;
       if (
@@ -629,7 +633,9 @@ export class VehicleController {
 
     const curveMult = evalTorqueCurve(r.rpm, spec.peakTorqueRpm, spec.redlineRpm);
     const boostMult = !r.lowRange && boosting && hasFuel ? 1.32 : 1.0;
-    r.torquePct = drivingThrottle && !isShiftingCut && hasFuel ? curveMult : 0;
+    const gentleMult =
+      gentle && !boosting ? 0.28 / Math.max(1, spec.engineForceScale) : 1.0;
+    r.torquePct = drivingThrottle && !isShiftingCut && hasFuel ? curveMult * gentleMult : 0;
 
     // Hydraulic Torque Converter stall multiplication
     const turbineRpm = signedWheelSpeed * Math.abs(activeRatio) * effectiveFinalDrive * rpmScale;
@@ -642,6 +648,7 @@ export class VehicleController {
         ? 112 *
           spec.engineForceScale *
           lowRangeThrottleGovernor *
+          gentleMult *
           curveMult *
           converterMult *
           boostMult *
@@ -689,7 +696,7 @@ export class VehicleController {
       const holdingBrakeStop = brakingFromForward && Math.abs(vLong) <= 8;
       const brakeActive =
         !holdingBrakeStop && !drivingThrottle && r.brakePressure > 0.02 && Math.abs(vLong) > 6;
-      const brakeTotal = brakeActive ? 620 * mass * r.brakePressure : 0;
+      const brakeTotal = brakeActive ? 620 * mass * r.brakePressure * (gentle ? 0.35 : 1.0) : 0;
 
       // Per-wheel local belly contact: wheels that climbed onto firm ground keep 100% of their load!
       let sumBellyPen = 0;
@@ -1134,7 +1141,11 @@ export class VehicleController {
     let fuelBurnPerSec = 0;
     if (drivingThrottle && hasFuel) {
       fuelBurnPerSec =
-        (0.9 + rpmFrac * 2.1) * mass * avgPowerMult * spec.fuelBurnMult * (boosting ? 1.75 : 1.0);
+        (0.9 + rpmFrac * 2.1) *
+        mass *
+        avgPowerMult *
+        spec.fuelBurnMult *
+        (boosting ? 1.75 : gentle ? 0.28 : 1.0);
       r.fuel = Math.max(0, r.fuel - fuelBurnPerSec * dt);
     } else if (hasFuel && !r.isRefueling) {
       fuelBurnPerSec = 0.06 * spec.fuelBurnMult;
